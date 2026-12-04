@@ -86,7 +86,7 @@ namespace LxMusic.Bridge.Online
                 var title = Value(item, "albumName", "albumname", "name");
                 if (id.Length == 0 || title.Length == 0) return null;
                 return new OnlineCollection { Platform = artist.Platform, Id = id, Title = TextUtil.HtmlDecode(title),
-                    Subtitle = artist.Title, Kind = OnlineCollectionKind.Album,
+                    Subtitle = OnlineCollectionSearch.AlbumArtistFromRecord(item), Kind = OnlineCollectionKind.Album,
                     TrackCount = item.Value<int?>("songcount") ?? item.Value<int?>("size") ?? item.Value<int?>("totalNum") ?? 0,
                     ArtworkUrl = artist.Platform == OnlinePlatform.Qq ? "https://y.gtimg.cn/music/photo_new/T002R500x500M000" + id + ".jpg" :
                         Value(item, "picUrl", "imgurl").Replace("{size}", "400") };

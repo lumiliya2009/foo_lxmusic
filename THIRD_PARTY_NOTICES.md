@@ -35,11 +35,14 @@ These packages are restored through NuGet. Their binaries are included with comp
 | Jint | 4.16.4 | BSD-2-Clause; `licenses/Jint-BSD-2-Clause.txt` |
 | Acornima | 1.7.0 | BSD-3-Clause; `licenses/Acornima-LICENSE.txt`, `licenses/Acornima-NOTICE.txt` |
 | Newtonsoft.Json | 13.0.3 | MIT; `licenses/Newtonsoft.Json-MIT.txt` |
+| TagLibSharp | 2.3.0 | LGPL-2.1-only; `licenses/TagLibSharp-LGPL-2.1.txt` |
 | System.Buffers | 4.5.1 | MIT; `licenses/system.buffers.txt` |
 | System.Memory | 4.5.5 | MIT; `licenses/system.memory.txt` |
 | System.Numerics.Vectors | 4.5.0 | MIT; `licenses/system.numerics.vectors.txt` |
 | System.Runtime.CompilerServices.Unsafe | 6.0.0 | MIT; `licenses/system.runtime.compilerservices.unsafe.txt` |
 
 Jint license retrieved at upstream revision `884bd0c4ebf7806f70041eae0370ee11a9c138bc`; Acornima license and notices retrieved at `401bd62d8aeb9f7cbe7b6147937a87e0c71747a8`. Newtonsoft.Json and .NET package license copies are taken from the corresponding NuGet packages.
+
+TagLibSharp is used to write MP3 and FLAC metadata. Its corresponding source is available at [TaglibSharp-2.3.0.0](https://github.com/mono/taglib-sharp/tree/TaglibSharp-2.3.0.0). To use a modified build, place a compatible `TagLibSharp.dll` next to the bridge executable. The .NET assembly loader checks the application directory before the bridge's embedded dependency resolver.
 
 This repository does not distribute music, album images, imported third-party source scripts, source subscriptions or provider accounts. Availability of online content depends on each provider and the source selected by the user.

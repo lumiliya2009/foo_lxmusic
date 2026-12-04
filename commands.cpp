@@ -1,5 +1,6 @@
 #include "stdafx.h"
 #include <cstring>
+#include <cstdlib>
 #include <atomic>
 #include <ctime>
 #include <deque>
@@ -186,6 +187,148 @@ void run_task(const char* title, Worker worker, Done done, bool showItem = false
         });
     });
 }
+
+void start_download_after_playback(std::string payload, std::string quality, std::string source) {
+    const auto defaults = saved_download_defaults();
+    if (defaults.folder.empty()) {
+        log_diagnostics("download_skipped", payload, "reason=no_download_directory");
+        return;
+    }
+    std::vector<std::string> args{ "download-after-playback", std::move(payload),
+        base64url_encode_text(defaults.folder), std::move(quality),
+        base64url_encode_text(defaults.naming_template), "0",
+        defaults.options.cleanup_duplicates ? "1" : "0", std::move(source) };
+    if (!defaults.subdirectory_template.empty()) args.push_back(base64url_encode_text(defaults.subdirectory_template));
+    if (diagnostics_logging_enabled()) args.push_back("trace-auto");
+    fb2k::splitTask([args = std::move(args)] {
+        log_diagnostics("download_started", args[1]);
+        try {
+            const auto manager = async_task_manager::tryGet();
+            auto& abort = manager.is_valid() ? manager->get_aborter() : fb2k::noAbort;
+            const auto result = run_bridge(args, abort, [&args](const BridgeLine& line) {
+                const auto& fields = line.fields;
+                if (fields.size() >= 3 && fields[0] == "DONE") {
+                    log_diagnostics("download_finished", args[1], "saved=%ld failed=%ld",
+                        std::strtol(fields[1].c_str(), nullptr, 10), std::strtol(fields[2].c_str(), nullptr, 10));
+                } else if (fields.size() == 4 && fields[0] == "AUTO_TRACE") {
+                    const auto safe = [](const std::string& value) {
+                        return value.size() < 64 && value.find_first_not_of(
+                            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-") == std::string::npos;
+                    };
+                    if (safe(fields[1]) && safe(fields[2]))
+                        log_diagnostics("bridge", args[1], "stage=%s error=%s http=%ld",
+                            fields[1].c_str(), fields[2].c_str(), std::strtol(fields[3].c_str(), nullptr, 10));
+                }
+            });
+            const auto summary = bridge_message(result, "DONE");
+            if (!summary.empty()) console::formatter() << "LX 播后下载：" << summary.c_str();
+            else if (result.lines.empty()) log_diagnostics("download_no_result", args[1]);
+        } catch (const exception_aborted&) {
+            log_diagnostics("download_cancelled", args[1]);
+        } catch (const std::exception& ex) {
+            log_diagnostics("download_bridge_failed", args[1]);
+            console::formatter() << "LX 播后下载失败：" << ex.what();
+        }
+    });
+}
+
+class playback_download_callback : public play_callback_static {
+public:
+    unsigned get_flags() override {
+        return flag_on_playback_starting | flag_on_playback_new_track | flag_on_playback_stop |
+            flag_on_playback_seek | flag_on_playback_dynamic_info | flag_on_playback_time;
+    }
+
+    void on_playback_starting(play_control::t_track_command command, bool) override {
+        log_diagnostics("host_starting", current_.payload, "command=%d", static_cast<int>(command));
+        current_ = {};
+        resuming_ = command == play_control::track_command_resume;
+    }
+    void on_playback_new_track(metadb_handle_ptr track) override {
+        Finish("next_track");
+        const auto resuming = resuming_;
+        resuming_ = false;
+        const auto eligible = !resuming && download_after_playback_enabled();
+        if (!eligible && !diagnostics_logging_enabled()) return;
+        try {
+            Payload payload;
+            std::string encoded;
+            if (!uri_to_payload(track->get_path(), encoded, &payload) || !payload.is_track()) {
+                log_diagnostics("track_skipped", {}, "reason=not_an_online_track");
+            } else if (eligible) {
+                log_diagnostics("track_candidate", encoded);
+                current_.payload = std::move(encoded);
+            } else {
+                log_diagnostics("track_skipped", encoded, "reason=%s", resuming ? "resumed" : "auto_download_disabled");
+            }
+        } catch (...) { current_ = {}; }
+    }
+    void on_playback_stop(play_control::t_stop_reason reason) override {
+        const auto type = reason == play_control::stop_reason_eof ? "eof" :
+            reason == play_control::stop_reason_user ? "user" :
+            reason == play_control::stop_reason_starting_another ? "starting_another" : "other";
+        log_diagnostics("host_stop", current_.payload, "reason=%s code=%d position=%.3f",
+            type, static_cast<int>(reason), current_.position);
+        if (reason == play_control::stop_reason_eof) Finish("eof");
+        else current_ = {};
+        resuming_ = false;
+    }
+    void on_playback_seek(double position) override {
+        log_diagnostics("host_seek", current_.payload, "position=%.3f candidate_cleared=1", position);
+        current_ = {};
+    }
+    void on_playback_time(double seconds) override { current_.position = seconds; }
+    void on_playback_dynamic_info(const file_info& info) override {
+        if (current_.payload.empty()) return;
+        const auto source = info.info_get("lx_playback_source");
+        const auto quality = info.info_get("lx_playback_quality");
+        if (!source || !quality) return;
+        try {
+            const auto length = info.info_get("lx_playback_length");
+            const auto duration = length ? std::atof(length) : current_.length;
+            if (current_.source != source || current_.quality != quality || current_.length != duration)
+                log_diagnostics("host_media_info", current_.payload, "source_known=%d quality_known=%d length=%.3f",
+                    *source != '\0', *quality != '\0', duration);
+            current_.source = source;
+            current_.quality = quality;
+            current_.length = duration;
+        } catch (...) { current_ = {}; }
+    }
+    void on_playback_pause(bool) override {}
+    void on_playback_edited(metadb_handle_ptr) override {}
+    void on_playback_dynamic_info_track(const file_info&) override {}
+    void on_volume_change(float) override {}
+
+private:
+    struct {
+        std::string payload, source, quality;
+        double length = 0, position = 0;
+    } current_;
+    bool resuming_ = false;
+
+    void Finish(const char* boundary) {
+        auto finished = std::move(current_);
+        current_ = {};
+        // Check the host's once-per-second position against the opened stream's duration.
+        const char* reason = nullptr;
+        if (finished.payload.empty()) reason = "no_candidate";
+        else if (finished.source.size() != 32) reason = "no_playback_source";
+        else if (finished.quality.empty()) reason = "no_playback_quality";
+        else if (finished.length - finished.position > 1.25) reason = "position_before_end";
+        else if (!download_after_playback_enabled()) reason = "auto_download_disabled";
+        else if (core_api::is_shutting_down()) reason = "shutting_down";
+        log_diagnostics("finish", finished.payload, "boundary=%s result=%s position=%.3f length=%.3f",
+            boundary, reason ? reason : "eligible", finished.position, finished.length);
+        if (reason) return;
+        try {
+            log_diagnostics("download_scheduled", finished.payload);
+            start_download_after_playback(std::move(finished.payload), std::move(finished.quality),
+                std::move(finished.source));
+        } catch (...) { log_diagnostics("download_schedule_failed"); }
+    }
+};
+
+static play_callback_static_factory_t<playback_download_callback> g_playback_download_callback;
 
 std::string type_label(const std::string& type) {
     if (type == "track") return "单曲";
@@ -1260,23 +1403,28 @@ void command_download(metadb_handle_list_cref items, const SearchPage* search_co
     try { if (!options.all_pages) request_file = write_payload_file(payloads); }
     catch (const std::exception& ex) { show_error("无法创建下载任务", ex.what()); return; }
     const auto output = last_folder;
+    const auto defaults = saved_download_defaults();
+    const auto subdirectory = defaults.subdirectory_template;
+    options.requests_per_minute = defaults.options.requests_per_minute;
 
     auto state = std::make_shared<async_state>();
     auto task = threaded_process_callback_lambda::create(
         threaded_process_callback_lambda::on_init_t{},
-        [state, request_file, output, quality, naming_template, options, search](threaded_process_status& status, abort_callback& abort) {
+        [state, request_file, output, quality, naming_template, subdirectory, options, search](threaded_process_status& status, abort_callback& abort) {
             status.set_item("正在读取下载项目…");
             status.set_progress(0);
             status.set_progress_secondary(0);
             try {
                 const auto skip = options.skip_failures ? "1" : "0";
                 const auto cleanup = options.cleanup_duplicates ? "1" : "0";
-                const std::vector<std::string> args = options.all_pages
+                std::vector<std::string> args = options.all_pages
                     ? std::vector<std::string>{ "download-search", base64url_encode_text(output), quality, base64url_encode_text(naming_template),
                         skip, cleanup, search.options.source, search.options.site, search.options.type,
                         base64url_encode_text(search.options.keyword), std::to_string(search.total_pages), std::to_string(search.limit), std::to_string(options.workers) }
                     : std::vector<std::string>{ "download-batch", base64url_encode_text(request_file),
                         base64url_encode_text(output), quality, base64url_encode_text(naming_template), skip, cleanup, std::to_string(options.workers) };
+                if (!subdirectory.empty()) args.push_back(base64url_encode_text(subdirectory));
+                if (options.requests_per_minute > 0) args.push_back("rpm=" + std::to_string(options.requests_per_minute));
                 state->result = run_bridge(args, abort,
                     [&status](const BridgeLine& line) { update_download_progress(status, line); });
             } catch (const exception_aborted&) {

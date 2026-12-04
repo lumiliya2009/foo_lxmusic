@@ -36,6 +36,7 @@ static class BridgeFixture
     {
         Console.OutputEncoding = new UTF8Encoding(false);
         string command = args[0];
+        if (command == "resolve-playback") command = "resolve";
         string id = command == "resolve" || command == "expand" ? Field(args[2], 5) : "";
         File.AppendAllText(Path.Combine(Root, "requests.log"), command + "\t" + id + Environment.NewLine);
         if (command == "download-name-preview")

@@ -16,6 +16,7 @@ namespace {
 class lxmusic_init : public initquit {
 public:
     void on_init() override {
+        lxmusic::refresh_diagnostics_logging();
         lxmusic::refresh_playlist_payload_info();
         lxmusic::start_update_checks();
     }

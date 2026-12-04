@@ -10,9 +10,15 @@ $inputSource = $inputSource.Substring($inputSource.IndexOf("`n") + 1)
 $streamSource = [IO.File]::ReadAllText((Join-Path $project 'media_stream.cpp'))
 if (-not $streamSource.StartsWith('#include "stdafx.h"')) { throw 'Unexpected stream source preamble' }
 $streamSource = $streamSource.Substring($streamSource.IndexOf("`n") + 1)
+$commands = [IO.File]::ReadAllText((Join-Path $project 'commands.cpp'))
+$callbackStart = $commands.IndexOf('class playback_download_callback :')
+if ($callbackStart -lt 0) { throw 'Playback download callback not found' }
+$callbackEnd = $commands.IndexOf('static play_callback_static_factory_t<playback_download_callback>', $callbackStart)
+if ($callbackEnd -lt 0) { throw 'Playback download callback factory not found' }
+$callback = "namespace lxmusic {`n" + $commands.Substring($callbackStart, $callbackEnd - $callbackStart) + "}`n"
 $harness = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'InputHostDouble.h'))
 $checks = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'InputRegression.cpp'))
-[IO.File]::WriteAllText((Join-Path $testBuild 'regression.cpp'), $harness + "`n" + $streamSource + "`n" + $inputSource + "`n" + $checks)
+[IO.File]::WriteAllText((Join-Path $testBuild 'regression.cpp'), $harness + "`n" + $streamSource + "`n" + $inputSource + "`n" + $callback + $checks)
 $testProject = @'
 <Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <ItemGroup Label="ProjectConfigurations"><ProjectConfiguration Include="Release|Win32"><Configuration>Release</Configuration><Platform>Win32</Platform></ProjectConfiguration><ProjectConfiguration Include="Release|x64"><Configuration>Release</Configuration><Platform>x64</Platform></ProjectConfiguration></ItemGroup>

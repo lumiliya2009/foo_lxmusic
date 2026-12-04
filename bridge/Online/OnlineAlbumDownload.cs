@@ -13,7 +13,7 @@ namespace LxMusic.Bridge.Online
         internal string DirectoryPath { get; private set; }
 
         internal static OnlineAlbumDownload Prepare(OnlineCollection album, string directory,
-            Func<OnlineCollection, int, OnlineSearchPage> readPage)
+            Func<OnlineCollection, int, OnlineSearchPage> readPage, string albumDirectory = null)
         {
             if (album == null || album.Kind != OnlineCollectionKind.Album)
                 throw new InvalidOperationException("所选项目不是专辑");
@@ -40,7 +40,7 @@ namespace LxMusic.Bridge.Online
 
             var name = SafeName(string.Join(" - ", new[] { album.Subtitle, album.Title }
                 .Where(value => !string.IsNullOrWhiteSpace(value))));
-            var folder = UniquePath(Path.GetFullPath(directory), name, true);
+            var folder = albumDirectory ?? UniquePath(Path.GetFullPath(directory), name, true);
             Directory.CreateDirectory(folder);
             return new OnlineAlbumDownload { Album = album, Tracks = tracks, DirectoryPath = folder };
         }

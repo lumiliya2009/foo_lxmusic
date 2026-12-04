@@ -15,14 +15,15 @@ namespace LxMusic.Bridge.Online
             { ".mp3", ".flac", ".m4a", ".aac", ".ogg", ".opus", ".wav" };
 
         public static int Clean(string directory, IEnumerable<string> downloadedFiles,
-            Action<string> progress = null, Action<string> warning = null)
+            Action<string> progress = null, Action<string> warning = null, Action<string, string> onDuplicate = null,
+            bool recursive = true)
         {
             var root = Path.GetFullPath(directory).TrimEnd('\\', '/') + Path.DirectorySeparatorChar;
             var created = new HashSet<string>(downloadedFiles.Select(Path.GetFullPath), StringComparer.OrdinalIgnoreCase);
             foreach (var path in created)
                 if (!path.StartsWith(root, StringComparison.OrdinalIgnoreCase) || !AudioExtensions.Contains(Path.GetExtension(path)))
                     throw new InvalidOperationException("查重文件不属于本次下载目录");
-            var originals = Scan(root, warning).Where(path => !created.Contains(path)).ToArray();
+            var originals = Scan(root, warning, recursive).Where(path => !created.Contains(path)).ToArray();
             var bySize = new Dictionary<long, List<string>>();
             foreach (var path in originals)
             {
@@ -51,7 +52,13 @@ namespace LxMusic.Bridge.Online
                                 if (!hashes.TryGetValue(original, out var hash)) hashes[original] = hash = Hash(original);
                                 if (hash != candidateHash) continue;
                                 // Re-read both files while locked; delete the verified handle, never a path that could have been replaced.
-                                if (DeleteIfEqual(original, candidate)) { duplicate = true; deleted++; break; }
+                                if (DeleteIfEqual(original, candidate))
+                                {
+                                    duplicate = true;
+                                    deleted++;
+                                    onDuplicate?.Invoke(candidate, original);
+                                    break;
+                                }
                             }
                             catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is Win32Exception)
                             { warning?.Invoke("文件被占用或无法比较，已保留：" + Path.GetFileName(candidate)); }
@@ -72,7 +79,7 @@ namespace LxMusic.Bridge.Online
             list.Add(path);
         }
 
-        private static IEnumerable<string> Scan(string directory, Action<string> warning)
+        private static IEnumerable<string> Scan(string directory, Action<string> warning, bool recursive)
         {
             var pending = new Stack<string>(); pending.Push(directory);
             while (pending.Count > 0)
@@ -93,7 +100,7 @@ namespace LxMusic.Bridge.Online
                     catch (IOException) { continue; }
                     catch (UnauthorizedAccessException) { continue; }
                     if ((attributes & FileAttributes.ReparsePoint) != 0) continue;
-                    if ((attributes & FileAttributes.Directory) != 0) pending.Push(path);
+                    if ((attributes & FileAttributes.Directory) != 0) { if (recursive) pending.Push(path); }
                     else if (AudioExtensions.Contains(Path.GetExtension(path))) yield return Path.GetFullPath(path);
                 }
             }

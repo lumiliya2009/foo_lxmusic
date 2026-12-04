@@ -1,4 +1,6 @@
 #include "stdafx.h"
+#include <atomic>
+#include <charconv>
 #include <foobar2000/helpers/atl-misc.h>
 #include <foobar2000/SDK/coreDarkMode.h>
 
@@ -22,6 +24,11 @@ cfg_bool g_auto_updates({ 0x628a3dad, 0xab3d, 0x4da6, { 0xa4, 0x1d, 0xa6, 0x16, 
 cfg_bool g_fixed_search_playlist({ 0x628a3db1, 0xab3d, 0x4da6, { 0xa4, 0x1d, 0xa6, 0x16, 0x92, 0x5b, 0xe1, 0x17 } }, false);
 cfg_string g_fixed_search_playlist_name({ 0x628a3db2, 0xab3d, 0x4da6, { 0xa4, 0x1d, 0xa6, 0x16, 0x92, 0x5b, 0xe1, 0x17 } }, "LX 搜索结果");
 const GUID guid_preferences = { 0x85d64b47, 0xc949, 0x409d,{ 0xa6, 0x8a, 0x5e, 0x31, 0xc5, 0x94, 0xef, 0x17 } };
+
+const GUID guid_pref_search = { 0x85d64b52, 0xc949, 0x409d,{ 0xa6, 0x8a, 0x5e, 0x31, 0xc5, 0x94, 0xef, 0x17 } };
+const GUID guid_pref_download = { 0x85d64b53, 0xc949, 0x409d,{ 0xa6, 0x8a, 0x5e, 0x31, 0xc5, 0x94, 0xef, 0x17 } };
+const GUID guid_pref_updates = { 0x85d64b54, 0xc949, 0x409d,{ 0xa6, 0x8a, 0x5e, 0x31, 0xc5, 0x94, 0xef, 0x17 } };
+const GUID guid_pref_logging = { 0x85d64b55, 0xc949, 0x409d,{ 0xa6, 0x8a, 0x5e, 0x31, 0xc5, 0x94, 0xef, 0x17 } };
 
 std::string dialog_text(HWND dialog, UINT id) {
     pfc::string8 value;
@@ -968,92 +975,112 @@ private:
     }
 };
 
-class preferences_dialog : public CDialogImpl<preferences_dialog>, public preferences_page_instance {
+cfg_bool g_download_after_playback({ 0x628a3db3, 0xab3d, 0x4da6, { 0xa4, 0x1d, 0xa6, 0x5b, 0xe1, 0x16, 0xe1, 0x17 } }, false);
+constexpr const char* default_download_subdirectory = "{艺术家}\\{专辑名}";
+cfg_string g_download_subdirectory({ 0x628a3db4, 0xab3d, 0x4da6, { 0xa4, 0x1d, 0xa6, 0x5b, 0xe1, 0x16, 0xe1, 0x17 } }, default_download_subdirectory);
+cfg_bool g_organize_downloads({ 0x628a3db5, 0xab3d, 0x4da6, { 0xa4, 0x1d, 0xa6, 0x5b, 0xe1, 0x16, 0xe1, 0x17 } }, false);
+cfg_int g_batch_requests_per_minute({ 0x628a3db6, 0xab3d, 0x4da6, { 0xa4, 0x1d, 0xa6, 0x5b, 0xe1, 0x16, 0xe1, 0x17 } }, 0);
+cfg_bool g_diagnostics_log({ 0x628a3db7, 0xab3d, 0x4da6, { 0xa4, 0x1d, 0xa6, 0x5b, 0xe1, 0x16, 0xe1, 0x17 } }, false);
+std::atomic_bool g_diagnostics_logging_enabled{ false };
+
+class preferences_form : public preferences_page_instance {
 public:
-    enum { IDD = IDD_LX_PREFERENCES };
-    explicit preferences_dialog(preferences_page_callback::ptr callback) : callback_(callback) {}
     t_uint32 get_state() override {
         return preferences_state::resettable | preferences_state::dark_mode_supported |
             (changed_ ? preferences_state::changed : 0);
     }
+protected:
+    explicit preferences_form(preferences_page_callback::ptr callback) : callback_(callback) {}
+    void SetChanged(bool changed) {
+        if (loading_ || changed_ == changed) return;
+        changed_ = changed;
+        callback_->on_state_changed();
+    }
+    fb2k::CCoreDarkModeHooks dark_;
+    bool loading_ = true;
+private:
+    preferences_page_callback::ptr callback_;
+    bool changed_ = false;
+};
+
+class download_preferences : public CDialogImpl<download_preferences>, public preferences_form {
+public:
+    enum { IDD = IDD_LX_PREF_DOWNLOAD };
+    static constexpr const char* page_name = "下载";
+    static constexpr int sort_order = 1;
+    static GUID page_guid() { return guid_pref_download; }
+    explicit download_preferences(preferences_page_callback::ptr callback) : preferences_form(callback) {}
     void apply() override {
+        const auto limit = dialog_text(*this, IDC_LX_BATCH_REQUEST_LIMIT);
+        int requests_per_minute = 0;
+        if (limit != "不限制") {
+            const auto end = limit.data() + limit.size();
+            const auto parsed = std::from_chars(limit.data(), end, requests_per_minute);
+            if (parsed.ec != std::errc() || parsed.ptr != end || requests_per_minute < 0) {
+                MessageBoxW(L"请选择不限制，或输入有效的每分钟请求数。", L"LX 在线音乐", MB_OK | MB_ICONINFORMATION);
+                GetDlgItem(IDC_LX_BATCH_REQUEST_LIMIT).SetFocus();
+                return;
+            }
+        }
         const auto pattern = dialog_text(*this, IDC_LX_DOWNLOAD_NAMING);
+        const bool organize = IsDlgButtonChecked(IDC_LX_ORGANIZE_DOWNLOADS) == BST_CHECKED;
+        auto subdirectory = dialog_text(*this, IDC_LX_DOWNLOAD_SUBDIRECTORY);
+        if (organize && subdirectory.find_first_not_of(" \t\r\n") == std::string::npos)
+            subdirectory = default_download_subdirectory;
         try {
-            const auto check = run_bridge_noabort({ "download-name-preview", base64url_encode_text(pattern), "flac" });
+            const auto check = run_bridge_noabort({ "download-name-preview", base64url_encode_text(pattern), "flac",
+                organize ? base64url_encode_text(subdirectory) : "-" });
             if (bridge_message(check, "NAME").empty()) throw std::runtime_error("文件命名格式无效");
         } catch (const std::exception& ex) {
-            MessageBoxW(pfc::stringcvt::string_wide_from_utf8(ex.what()), L"文件命名格式无效", MB_OK | MB_ICONINFORMATION);
-            GetDlgItem(IDC_LX_DOWNLOAD_NAMING).SetFocus();
-            return;
-        }
-        auto search_playlist = dialog_text(*this, IDC_LX_FIXED_SEARCH_PLAYLIST_NAME);
-        const auto not_space = [](unsigned char c) { return c != ' ' && c != '\t' && c != '\r' && c != '\n'; };
-        search_playlist.erase(search_playlist.begin(),
-            std::find_if(search_playlist.begin(), search_playlist.end(), not_space));
-        search_playlist.erase(
-            std::find_if(search_playlist.rbegin(), search_playlist.rend(), not_space).base(),
-            search_playlist.end());
-        if (IsDlgButtonChecked(IDC_LX_FIXED_SEARCH_PLAYLIST) == BST_CHECKED && search_playlist.empty()) {
-            MessageBoxW(L"请输入固定播放列表的名称。", L"LX 在线音乐", MB_OK | MB_ICONINFORMATION);
-            GetDlgItem(IDC_LX_FIXED_SEARCH_PLAYLIST_NAME).SetFocus();
+            MessageBoxW(pfc::stringcvt::string_wide_from_utf8(ex.what()), L"下载命名或子目录格式无效", MB_OK | MB_ICONINFORMATION);
             return;
         }
         g_download_folder = dialog_text(*this, IDC_LX_FOLDER).c_str();
         static const char* qualities[] = { "128k", "320k", "flac", "flac24bit" };
         g_download_quality = qualities[std::clamp(CComboBox(GetDlgItem(IDC_LX_DOWNLOAD_QUALITY)).GetCurSel(), 0, 3)];
         g_download_naming = pattern.c_str();
+        g_download_subdirectory = subdirectory.c_str();
+        g_organize_downloads = organize;
         g_download_workers = std::clamp(CComboBox(GetDlgItem(IDC_LX_DOWNLOAD_WORKERS)).GetCurSel() + 1, 1, 16);
+        g_batch_requests_per_minute = requests_per_minute;
         g_download_skip_failures = IsDlgButtonChecked(IDC_LX_DOWNLOAD_SKIP_FAILURES) == BST_CHECKED;
         g_download_cleanup = IsDlgButtonChecked(IDC_LX_DOWNLOAD_CLEANUP) == BST_CHECKED;
+        g_download_after_playback = IsDlgButtonChecked(IDC_LX_DOWNLOAD_AFTER_PLAYBACK) == BST_CHECKED;
         g_download_overrides = IsDlgButtonChecked(IDC_LX_DOWNLOAD_OVERRIDES) == BST_CHECKED;
-        g_auto_updates = IsDlgButtonChecked(IDC_LX_AUTO_UPDATES) == BST_CHECKED;
-        g_fixed_search_playlist = IsDlgButtonChecked(IDC_LX_FIXED_SEARCH_PLAYLIST) == BST_CHECKED;
-        g_fixed_search_playlist_name = search_playlist.c_str();
-        changed_ = false;
-        callback_->on_state_changed();
-        start_update_checks();
+        SetChanged(false);
     }
     void reset() override {
         Load(true);
-        changed_ = true;
-        callback_->on_state_changed();
+        SetChanged(true);
     }
-    BEGIN_MSG_MAP(preferences_dialog)
+    BEGIN_MSG_MAP(download_preferences)
         MSG_WM_INITDIALOG(OnInitDialog)
         COMMAND_HANDLER(IDC_LX_FOLDER, EN_CHANGE, OnChanged)
         COMMAND_HANDLER(IDC_LX_DOWNLOAD_NAMING, CBN_EDITCHANGE, OnChanged)
         COMMAND_HANDLER(IDC_LX_DOWNLOAD_NAMING, CBN_SELCHANGE, OnChanged)
+        COMMAND_HANDLER(IDC_LX_DOWNLOAD_SUBDIRECTORY, EN_CHANGE, OnChanged)
+        COMMAND_HANDLER(IDC_LX_ORGANIZE_DOWNLOADS, BN_CLICKED, OnChanged)
         COMMAND_HANDLER(IDC_LX_DOWNLOAD_QUALITY, CBN_SELCHANGE, OnChanged)
         COMMAND_HANDLER(IDC_LX_DOWNLOAD_WORKERS, CBN_SELCHANGE, OnChanged)
-        COMMAND_HANDLER(IDC_LX_AUTO_UPDATES, BN_CLICKED, OnChanged)
+        COMMAND_HANDLER(IDC_LX_BATCH_REQUEST_LIMIT, CBN_EDITCHANGE, OnChanged)
+        COMMAND_HANDLER(IDC_LX_BATCH_REQUEST_LIMIT, CBN_SELCHANGE, OnChanged)
         COMMAND_HANDLER(IDC_LX_DOWNLOAD_OVERRIDES, BN_CLICKED, OnChanged)
         COMMAND_HANDLER(IDC_LX_DOWNLOAD_SKIP_FAILURES, BN_CLICKED, OnChanged)
         COMMAND_HANDLER(IDC_LX_DOWNLOAD_CLEANUP, BN_CLICKED, OnChanged)
-        COMMAND_HANDLER(IDC_LX_FIXED_SEARCH_PLAYLIST, BN_CLICKED, OnChanged)
-        COMMAND_HANDLER(IDC_LX_FIXED_SEARCH_PLAYLIST_NAME, CBN_EDITCHANGE, OnChanged)
-        COMMAND_HANDLER(IDC_LX_FIXED_SEARCH_PLAYLIST_NAME, CBN_SELCHANGE, OnChanged)
+        COMMAND_HANDLER(IDC_LX_DOWNLOAD_AFTER_PLAYBACK, BN_CLICKED, OnChanged)
         COMMAND_HANDLER(IDC_LX_BROWSE, BN_CLICKED, OnBrowse)
-        COMMAND_HANDLER(IDC_LX_CHECK_NOW, BN_CLICKED, OnCheck)
     END_MSG_MAP()
 private:
-    preferences_page_callback::ptr callback_;
-    fb2k::CCoreDarkModeHooks dark_;
-    bool changed_ = false, loading_ = true;
     BOOL OnInitDialog(CWindow, LPARAM) {
         dark_.AddDialogWithControls(*this);
         auto quality = CComboBox(GetDlgItem(IDC_LX_DOWNLOAD_QUALITY));
         for (const auto label : { L"128K", L"320K", L"FLAC", L"Hi-Res / 24bit" }) quality.AddString(label);
         auto workers = CComboBox(GetDlgItem(IDC_LX_DOWNLOAD_WORKERS));
         for (int i = 1; i <= 16; ++i) workers.AddString(std::to_wstring(i).c_str());
-        auto playlists = playlist_manager::get();
-        auto target = CComboBox(GetDlgItem(IDC_LX_FIXED_SEARCH_PLAYLIST_NAME));
-        for (t_size index = 0; index < playlists->get_playlist_count(); ++index) {
-            pfc::string8 name;
-            if (playlists->playlist_get_name(index, name) && !name.is_empty()) {
-                pfc::stringcvt::string_wide_from_utf8 converted(name);
-                target.AddString(converted);
-            }
-        }
+        auto limit = CComboBox(GetDlgItem(IDC_LX_BATCH_REQUEST_LIMIT));
+        for (const auto label : { L"不限制", L"15", L"30", L"60", L"120", L"300" }) limit.AddString(label);
+        limit.LimitText(10);
+        GetDlgItem(IDC_LX_DOWNLOAD_SUBDIRECTORY).SendMessage(EM_SETLIMITTEXT, 256);
         fill_download_naming(GetDlgItem(IDC_LX_DOWNLOAD_NAMING), g_download_naming.get().c_str());
         Load(false);
         return FALSE;
@@ -1063,26 +1090,26 @@ private:
         const std::string folder = defaults || g_download_folder.get().is_empty() ? default_download_folder() : g_download_folder.get().c_str();
         uSetDlgItemText(*this, IDC_LX_FOLDER, folder.c_str());
         uSetDlgItemText(*this, IDC_LX_DOWNLOAD_NAMING, defaults ? "{序号} - {曲名} - {艺术家}" : g_download_naming.get().c_str());
+        uSetDlgItemText(*this, IDC_LX_DOWNLOAD_SUBDIRECTORY,
+            defaults ? default_download_subdirectory : g_download_subdirectory.get().c_str());
         const std::string quality = defaults ? "flac" : g_download_quality.get().c_str();
         CComboBox(GetDlgItem(IDC_LX_DOWNLOAD_QUALITY)).SetCurSel(quality == "128k" ? 0 : quality == "320k" ? 1 : quality == "flac" ? 2 : 3);
         CComboBox(GetDlgItem(IDC_LX_DOWNLOAD_WORKERS)).SetCurSel((defaults ? 3 : std::clamp(static_cast<int>(g_download_workers), 1, 16)) - 1);
-        CheckDlgButton(IDC_LX_AUTO_UPDATES, defaults || g_auto_updates ? BST_CHECKED : BST_UNCHECKED);
+        const auto rate = defaults ? 0 : static_cast<int>(g_batch_requests_per_minute);
+        const auto limit = rate > 0 ? std::to_string(rate) : std::string("不限制");
+        uSetDlgItemText(*this, IDC_LX_BATCH_REQUEST_LIMIT, limit.c_str());
         CheckDlgButton(IDC_LX_DOWNLOAD_OVERRIDES, defaults || g_download_overrides ? BST_CHECKED : BST_UNCHECKED);
         CheckDlgButton(IDC_LX_DOWNLOAD_SKIP_FAILURES, defaults || g_download_skip_failures ? BST_CHECKED : BST_UNCHECKED);
         CheckDlgButton(IDC_LX_DOWNLOAD_CLEANUP, !defaults && g_download_cleanup ? BST_CHECKED : BST_UNCHECKED);
-        CheckDlgButton(IDC_LX_FIXED_SEARCH_PLAYLIST, !defaults && g_fixed_search_playlist ? BST_CHECKED : BST_UNCHECKED);
-        uSetDlgItemText(*this, IDC_LX_FIXED_SEARCH_PLAYLIST_NAME,
-            defaults ? "LX 搜索结果" : g_fixed_search_playlist_name.get().c_str());
+        CheckDlgButton(IDC_LX_ORGANIZE_DOWNLOADS, !defaults && g_organize_downloads ? BST_CHECKED : BST_UNCHECKED);
+        GetDlgItem(IDC_LX_DOWNLOAD_SUBDIRECTORY).EnableWindow(!defaults && g_organize_downloads ? TRUE : FALSE);
+        CheckDlgButton(IDC_LX_DOWNLOAD_AFTER_PLAYBACK, !defaults && g_download_after_playback ? BST_CHECKED : BST_UNCHECKED);
         loading_ = false;
-        UpdateFixedSearchPlaylistState();
-    }
-    void UpdateFixedSearchPlaylistState() {
-        GetDlgItem(IDC_LX_FIXED_SEARCH_PLAYLIST_NAME).EnableWindow(
-            IsDlgButtonChecked(IDC_LX_FIXED_SEARCH_PLAYLIST) == BST_CHECKED ? TRUE : FALSE);
     }
     LRESULT OnChanged(WORD, WORD id, HWND, BOOL&) {
-        if (id == IDC_LX_FIXED_SEARCH_PLAYLIST) UpdateFixedSearchPlaylistState();
-        if (!loading_) { changed_ = true; callback_->on_state_changed(); }
+        if (id == IDC_LX_ORGANIZE_DOWNLOADS)
+            GetDlgItem(IDC_LX_DOWNLOAD_SUBDIRECTORY).EnableWindow(IsDlgButtonChecked(id) == BST_CHECKED ? TRUE : FALSE);
+        SetChanged(true);
         return 0;
     }
     LRESULT OnBrowse(WORD, WORD, HWND, BOOL&) {
@@ -1097,21 +1124,169 @@ private:
         }
         return 0;
     }
+};
+
+class search_preferences : public CDialogImpl<search_preferences>, public preferences_form {
+public:
+    enum { IDD = IDD_LX_PREF_SEARCH };
+    static constexpr const char* page_name = "搜索";
+    static constexpr int sort_order = 0;
+    static GUID page_guid() { return guid_pref_search; }
+    explicit search_preferences(preferences_page_callback::ptr callback) : preferences_form(callback) {}
+    void apply() override {
+        auto name = dialog_text(*this, IDC_LX_FIXED_SEARCH_PLAYLIST_NAME);
+        const auto not_space = [](unsigned char c) { return c != ' ' && c != '\t' && c != '\r' && c != '\n'; };
+        name.erase(name.begin(), std::find_if(name.begin(), name.end(), not_space));
+        name.erase(std::find_if(name.rbegin(), name.rend(), not_space).base(), name.end());
+        const bool fixed = IsDlgButtonChecked(IDC_LX_FIXED_SEARCH_PLAYLIST) == BST_CHECKED;
+        if (fixed && name.empty()) {
+            MessageBoxW(L"请输入固定播放列表的名称。", L"LX 在线音乐", MB_OK | MB_ICONINFORMATION);
+            GetDlgItem(IDC_LX_FIXED_SEARCH_PLAYLIST_NAME).SetFocus();
+            return;
+        }
+        g_fixed_search_playlist = fixed;
+        g_fixed_search_playlist_name = name.c_str();
+        SetChanged(false);
+    }
+    void reset() override {
+        Load(true);
+        SetChanged(true);
+    }
+    BEGIN_MSG_MAP(search_preferences)
+        MSG_WM_INITDIALOG(OnInitDialog)
+        COMMAND_HANDLER(IDC_LX_FIXED_SEARCH_PLAYLIST, BN_CLICKED, OnChanged)
+        COMMAND_HANDLER(IDC_LX_FIXED_SEARCH_PLAYLIST_NAME, CBN_EDITCHANGE, OnChanged)
+        COMMAND_HANDLER(IDC_LX_FIXED_SEARCH_PLAYLIST_NAME, CBN_SELCHANGE, OnChanged)
+    END_MSG_MAP()
+private:
+    BOOL OnInitDialog(CWindow, LPARAM) {
+        dark_.AddDialogWithControls(*this);
+        auto playlists = playlist_manager::get();
+        auto target = CComboBox(GetDlgItem(IDC_LX_FIXED_SEARCH_PLAYLIST_NAME));
+        for (t_size index = 0; index < playlists->get_playlist_count(); ++index) {
+            pfc::string8 name;
+            if (playlists->playlist_get_name(index, name) && !name.is_empty()) {
+                pfc::stringcvt::string_wide_from_utf8 converted(name);
+                target.AddString(converted);
+            }
+        }
+        Load(false);
+        return FALSE;
+    }
+    void Load(bool defaults) {
+        loading_ = true;
+        const bool fixed = !defaults && g_fixed_search_playlist;
+        CheckDlgButton(IDC_LX_FIXED_SEARCH_PLAYLIST, fixed ? BST_CHECKED : BST_UNCHECKED);
+        uSetDlgItemText(*this, IDC_LX_FIXED_SEARCH_PLAYLIST_NAME,
+            defaults ? "LX 搜索结果" : g_fixed_search_playlist_name.get().c_str());
+        GetDlgItem(IDC_LX_FIXED_SEARCH_PLAYLIST_NAME).EnableWindow(fixed ? TRUE : FALSE);
+        loading_ = false;
+    }
+    LRESULT OnChanged(WORD, WORD id, HWND, BOOL&) {
+        if (id == IDC_LX_FIXED_SEARCH_PLAYLIST)
+            GetDlgItem(IDC_LX_FIXED_SEARCH_PLAYLIST_NAME).EnableWindow(IsDlgButtonChecked(id) == BST_CHECKED ? TRUE : FALSE);
+        SetChanged(true);
+        return 0;
+    }
+};
+
+class update_preferences : public CDialogImpl<update_preferences>, public preferences_form {
+public:
+    enum { IDD = IDD_LX_PREF_UPDATES };
+    static constexpr const char* page_name = "更新";
+    static constexpr int sort_order = 2;
+    static GUID page_guid() { return guid_pref_updates; }
+    explicit update_preferences(preferences_page_callback::ptr callback) : preferences_form(callback) {}
+    void apply() override {
+        g_auto_updates = IsDlgButtonChecked(IDC_LX_AUTO_UPDATES) == BST_CHECKED;
+        SetChanged(false);
+        start_update_checks();
+    }
+    void reset() override {
+        CheckDlgButton(IDC_LX_AUTO_UPDATES, BST_CHECKED);
+        SetChanged(true);
+    }
+    BEGIN_MSG_MAP(update_preferences)
+        MSG_WM_INITDIALOG(OnInitDialog)
+        COMMAND_HANDLER(IDC_LX_AUTO_UPDATES, BN_CLICKED, OnChanged)
+        COMMAND_HANDLER(IDC_LX_CHECK_NOW, BN_CLICKED, OnCheck)
+    END_MSG_MAP()
+private:
+    BOOL OnInitDialog(CWindow, LPARAM) {
+        dark_.AddDialogWithControls(*this);
+        CheckDlgButton(IDC_LX_AUTO_UPDATES, g_auto_updates ? BST_CHECKED : BST_UNCHECKED);
+        loading_ = false;
+        return FALSE;
+    }
+    LRESULT OnChanged(WORD, WORD, HWND, BOOL&) { SetChanged(true); return 0; }
     LRESULT OnCheck(WORD, WORD, HWND, BOOL&) { command_check_update(); return 0; }
 };
 
-class preferences_page_lxmusic : public preferences_page_impl<preferences_dialog> {
+class logging_preferences : public CDialogImpl<logging_preferences>, public preferences_form {
 public:
-    const char* get_name() override { return "LX 在线音乐"; }
-    GUID get_guid() override { return guid_preferences; }
-    GUID get_parent_guid() override { return preferences_page::guid_tools; }
+    enum { IDD = IDD_LX_PREF_LOGGING };
+    static constexpr const char* page_name = "日志";
+    static constexpr int sort_order = 3;
+    static GUID page_guid() { return guid_pref_logging; }
+    explicit logging_preferences(preferences_page_callback::ptr callback) : preferences_form(callback) {}
+    void apply() override {
+        g_diagnostics_log = IsDlgButtonChecked(IDC_LX_DIAGNOSTIC_LOG) == BST_CHECKED;
+        refresh_diagnostics_logging();
+        SetChanged(false);
+    }
+    void reset() override {
+        CheckDlgButton(IDC_LX_DIAGNOSTIC_LOG, BST_UNCHECKED);
+        SetChanged(true);
+    }
+    BEGIN_MSG_MAP(logging_preferences)
+        MSG_WM_INITDIALOG(OnInitDialog)
+        COMMAND_HANDLER(IDC_LX_DIAGNOSTIC_LOG, BN_CLICKED, OnChanged)
+        COMMAND_HANDLER(IDC_LX_OPEN_DIAGNOSTIC_LOG, BN_CLICKED, OnOpenLog)
+    END_MSG_MAP()
+private:
+    BOOL OnInitDialog(CWindow, LPARAM) {
+        dark_.AddDialogWithControls(*this);
+        CheckDlgButton(IDC_LX_DIAGNOSTIC_LOG, g_diagnostics_log ? BST_CHECKED : BST_UNCHECKED);
+        loading_ = false;
+        return FALSE;
+    }
+    LRESULT OnChanged(WORD, WORD, HWND, BOOL&) { SetChanged(true); return 0; }
+    LRESULT OnOpenLog(WORD, WORD, HWND, BOOL&) {
+        const pfc::stringcvt::string_wide_from_utf8 path(diagnostic_log_path().c_str());
+        if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) {
+            MessageBoxW(L"还没有日志文件。勾选记录日志并应用，再执行要诊断的操作。", L"LX 在线音乐", MB_OK | MB_ICONINFORMATION);
+        } else if (reinterpret_cast<INT_PTR>(ShellExecuteW(*this, L"open", path, nullptr, nullptr, SW_SHOWNORMAL)) <= 32) {
+            MessageBoxW(path, L"LX 诊断日志", MB_OK | MB_ICONINFORMATION);
+        }
+        return 0;
+    }
 };
-static preferences_page_factory_t<preferences_page_lxmusic> g_preferences_page;
+
+template<typename Dialog>
+class lx_preferences_page : public preferences_page_impl<Dialog> {
+public:
+    const char* get_name() override { return Dialog::page_name; }
+    GUID get_guid() override { return Dialog::page_guid(); }
+    GUID get_parent_guid() override { return guid_preferences; }
+    double get_sort_priority() override { return Dialog::sort_order; }
+};
+static preferences_branch_factory g_preferences_branch(guid_preferences, preferences_page::guid_tools, "LX 在线音乐");
+static preferences_page_factory_t<lx_preferences_page<search_preferences>> g_search_preferences;
+static preferences_page_factory_t<lx_preferences_page<download_preferences>> g_download_preferences;
+static preferences_page_factory_t<lx_preferences_page<update_preferences>> g_update_preferences;
+static preferences_page_factory_t<lx_preferences_page<logging_preferences>> g_logging_preferences;
 
 } // namespace
 
 bool automatic_updates_enabled() { return g_auto_updates; }
 bool download_overrides_enabled() { return g_download_overrides; }
+bool download_after_playback_enabled() { return g_download_after_playback; }
+bool diagnostics_logging_enabled() noexcept { return g_diagnostics_logging_enabled.load(); }
+void refresh_diagnostics_logging() {
+    const bool enabled = g_diagnostics_log;
+    if (!g_diagnostics_logging_enabled.exchange(enabled) && enabled)
+        log_diagnostics("logging_enabled", {}, "version=%s", kVersion);
+}
 bool use_fixed_search_playlist() { return g_fixed_search_playlist; }
 std::string fixed_search_playlist_name() { return g_fixed_search_playlist_name.get().c_str(); }
 DownloadDefaults saved_download_defaults() {
@@ -1119,12 +1294,17 @@ DownloadDefaults saved_download_defaults() {
     result.folder = g_download_folder.get().is_empty() ? default_download_folder() : g_download_folder.get().c_str();
     result.quality = g_download_quality.get().c_str();
     result.naming_template = g_download_naming.get().c_str();
+    if (g_organize_downloads) {
+        result.subdirectory_template = g_download_subdirectory.get().c_str();
+        if (result.subdirectory_template.empty()) result.subdirectory_template = default_download_subdirectory;
+    }
     result.options.skip_failures = g_download_skip_failures;
     result.options.cleanup_duplicates = g_download_cleanup;
     result.options.workers = std::clamp(static_cast<int>(g_download_workers), 1, 16);
+    result.options.requests_per_minute = std::max(0, static_cast<int>(g_batch_requests_per_minute));
     return result;
 }
-void show_component_preferences() { ui_control::get()->show_preferences(guid_preferences); }
+void show_component_preferences() { ui_control::get()->show_preferences(guid_pref_search); }
 
 bool show_search_dialog(SearchOptions& options, const std::vector<SourceOption>& sources) {
     search_dialog dialog;

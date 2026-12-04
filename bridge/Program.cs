@@ -23,13 +23,17 @@ namespace LxMusic.Bridge.Online
             {
                 if (args.Length < 2) throw new InvalidOperationException("缺少命令或数据目录");
                 var command = args[0].Trim().ToLowerInvariant();
+                var requestsPerMinute = command == "download-batch" || command == "download-search"
+                    ? BatchRequestLimit(ref args) : 0;
                 AppPaths.Initialize(PayloadCodec.DecodeText(args[1]));
                 UpdateInstaller.CleanupStages(AppPaths.File("updates"));
 
                 if (command == "download-name-preview")
                 {
-                    if (args.Length != 4) throw new InvalidOperationException("命名预览参数不完整");
-                    Emit("NAME", PayloadCodec.EncodeText(DownloadFileNaming.Preview(ArgText(args, 2), OnlineQuality.FromId(args[3]))));
+                    if (args.Length != 4 && args.Length != 5) throw new InvalidOperationException("命名预览参数不完整");
+                    var name = DownloadFileNaming.Preview(ArgText(args, 2), OnlineQuality.FromId(args[3]));
+                    var directory = args.Length == 5 ? DownloadFileNaming.Subdirectory(ArgText(args, 4), "示例专辑艺术家", "示例专辑", "示例平台") : "";
+                    Emit("NAME", PayloadCodec.EncodeText(Path.Combine(directory, name)));
                     return 0;
                 }
 
@@ -90,11 +94,13 @@ namespace LxMusic.Bridge.Online
                             break;
                         case "kugou-logout": accounts.Remove(OnlinePlatform.Kugou); Ok("已退出酷狗账号，本地登录凭据已清除"); break;
                         case "expand": Expand(repository.Value, args); break;
+                        case "resolve-playback": Resolve(repository.Value, args, preferDownloaded: true); break;
                         case "resolve": Resolve(repository.Value, args); break;
                         case "lyrics": Lyrics(args); break;
-                        case "download-batch": DownloadBatch(repository.Value, args); break;
+                        case "download-batch": DownloadBatch(repository.Value, args, requestsPerMinute); break;
                         case "download-single": DownloadSingle(repository.Value, args); break;
-                        case "download-search": DownloadSearch(repository.Value, args); break;
+                        case "download-after-playback": DownloadSingle(repository.Value, args, automatic: true); break;
+                        case "download-search": DownloadSearch(repository.Value, args, requestsPerMinute); break;
                         default: throw new InvalidOperationException("未知命令：" + command);
                     }
                 }
@@ -367,8 +373,11 @@ namespace LxMusic.Bridge.Online
                 page = ArtistCatalog.Tracks(collection, 1, 100);
             else throw new InvalidOperationException("所选项目不是专辑、歌手或歌单");
 
+            var context = payload.Kind == "playlist" ? "playlist:" + PayloadCodec.PlaylistContext(collection) :
+                payload.Kind == "album" ? "album:" + PayloadCodec.EncodeText(collection.Id) + "\n" +
+                    PayloadCodec.EncodeText(collection.Subtitle) + "\n" + collection.Title : "";
             foreach (var track in page.Tracks)
-                Emit("ITEM", PayloadCodec.FromTrack(track, SearchQualityForTrack(track, quality)));
+                Emit("ITEM", PayloadCodec.FromTrack(track, SearchQualityForTrack(track, quality), context));
             Ok("已展开 " + page.Tracks.Count + " 首歌曲");
         }
 
@@ -386,16 +395,27 @@ namespace LxMusic.Bridge.Online
                 (string.IsNullOrWhiteSpace(requested) ? OnlineQuality.High.Id : requested);
         }
 
-        private static void Resolve(OnlineMusicRepository repository, string[] args)
+        private static void Resolve(OnlineMusicRepository repository, string[] args, bool preferDownloaded = false)
         {
             if (args.Length < 4) throw new InvalidOperationException("解析参数不完整");
             var payload = PayloadCodec.Parse(args[2]);
             if (payload.Kind != "track") throw new InvalidOperationException("请先按回车打开专辑、歌手或歌单，再选择歌曲播放");
             var wanted = OnlineQuality.FromId(args[3]) ?? OnlineQuality.FromId(payload.PreferredQuality) ?? OnlineQuality.High;
+            var track = payload.ToTrack();
+            if (preferDownloaded)
+            {
+                var downloaded = DownloadedTracks.Find(track, wanted);
+                if (downloaded != null)
+                {
+                    Emit("LOCAL");
+                    Emit("URL", PayloadCodec.EncodeText(downloaded.Url), downloaded.Quality.Id, "-");
+                    Emit("REMAINING", "0");
+                    return;
+                }
+            }
             if (args.Length > 5 && !string.IsNullOrEmpty(args[5])) repository.Sources.Use(args[5]);
             Emit("SOURCEID", repository.Sources.State.Id);
             var tried = new List<string>(args.Length > 4 ? args[4].Split(',') : Array.Empty<string>());
-            var track = payload.ToTrack();
             var media = repository.Resolve(track, wanted, tried, quality =>
             {
                 tried.Add(quality);
@@ -449,7 +469,18 @@ namespace LxMusic.Bridge.Online
             return value;
         }
 
-        private static void DownloadBatch(OnlineMusicRepository repository, string[] args)
+        private static int BatchRequestLimit(ref string[] args)
+        {
+            const string prefix = "rpm=";
+            var option = args[args.Length - 1];
+            if (!option.StartsWith(prefix, StringComparison.Ordinal)) return 0;
+            if (!int.TryParse(option.Substring(prefix.Length), NumberStyles.None, CultureInfo.InvariantCulture, out var limit))
+                throw new InvalidOperationException("每分钟最多请求数必须为非负整数");
+            Array.Resize(ref args, args.Length - 1);
+            return limit;
+        }
+
+        private static void DownloadBatch(OnlineMusicRepository repository, string[] args, int requestsPerMinute)
         {
             if (args.Length < 5) throw new InvalidOperationException("下载参数不完整");
             var template = args.Length > 5 ? ArgText(args, 5) : null;
@@ -458,27 +489,75 @@ namespace LxMusic.Bridge.Online
             if (payloads.Count == 0) throw new InvalidOperationException("没有可下载的歌曲或专辑");
             if (repository.Sources.State.Imported) repository.Sources.Use(repository.Sources.State.Id);
             var session = new DownloadSession(repository, ArgText(args, 3), args[4], template,
-                DownloadFlag(args, 6, true), DownloadFlag(args, 7, false), Emit, UserMessage, DownloadWorkers(args, 8));
+                DownloadFlag(args, 6, true), DownloadFlag(args, 7, false), Emit, UserMessage, DownloadWorkers(args, 8),
+                args.Length > 9 ? ArgText(args, 9) : null, requestsPerMinute);
             session.Process(payloads);
             session.Finish();
         }
 
-        private static void DownloadSingle(OnlineMusicRepository repository, string[] args)
+        private static void DownloadSingle(OnlineMusicRepository repository, string[] args, bool automatic = false)
         {
-            if (args.Length != 8) throw new InvalidOperationException("单曲下载参数不完整");
-            if (repository.Sources.State.Imported) repository.Sources.Use(repository.Sources.State.Id);
+            var diagnose = automatic && args[args.Length - 1] == "trace-auto";
+            if (diagnose) Array.Resize(ref args, args.Length - 1);
+            if (automatic ? args.Length != 9 && args.Length != 10 : args.Length != 8)
+                throw new InvalidOperationException("单曲下载参数不完整");
             var template = ArgText(args, 5);
             DownloadFileNaming.ValidateTemplate(template);
-            var session = new DownloadSession(repository, ArgText(args, 3), args[4], template,
-                DownloadFlag(args, 6, false), DownloadFlag(args, 7, false), Emit, UserMessage, 1);
-            session.Process(new List<string> { args[2] });
-            session.Finish();
+            var subdirectory = automatic && args.Length == 10 ? ArgText(args, 9) : null;
+            void Trace(string stage)
+            {
+                if (diagnose) Emit("AUTO_TRACE", stage, "", "0");
+            }
+            void Download()
+            {
+                var session = new DownloadSession(repository, ArgText(args, 3), args[4], template,
+                    DownloadFlag(args, 6, false), DownloadFlag(args, 7, false), Emit, UserMessage,
+                    subdirectoryTemplate: subdirectory, traceAutomatic: diagnose);
+                session.Process(new List<string> { args[2] });
+                session.Finish();
+            }
+            if (!automatic)
+            {
+                if (repository.Sources.State.Imported) repository.Sources.Use(repository.Sources.State.Id);
+                Download();
+                return;
+            }
+
+            var payload = PayloadCodec.Parse(args[2]);
+            if (payload.Kind != "track") throw new InvalidOperationException("自动下载仅支持歌曲");
+            var track = payload.ToTrack();
+            var wanted = OnlineQuality.FromId(args[4]) ?? throw new InvalidOperationException("自动下载音质无效");
+            var key = AppPaths.File("downloaded-tracks").ToUpperInvariant() + "\n" + track.Platform.Id + "\n" + track.Id;
+            using (var pending = new Mutex(false, "Local\\FooLxMusicAutoDownload-" + TextUtil.Md5Hex(key)))
+            {
+                try
+                {
+                    if (!pending.WaitOne(0))
+                    {
+                        Trace("already_running");
+                        return;
+                    }
+                }
+                catch (AbandonedMutexException) { }
+                try
+                {
+                    if (DownloadedTracks.Find(track, wanted) != null)
+                    {
+                        Trace("existing_local");
+                        return;
+                    }
+                    Trace("selecting_source");
+                    repository.Sources.Use(args[8]);
+                    Download();
+                }
+                finally { pending.ReleaseMutex(); }
+            }
         }
 
-        private static void DownloadSearch(OnlineMusicRepository repository, string[] args)
+        private static void DownloadSearch(OnlineMusicRepository repository, string[] args, int requestsPerMinute)
         {
             // folder, quality, template, skip failures, cleanup, source, site, type, keyword, pages, limit
-            if (args.Length != 13 && args.Length != 14) throw new InvalidOperationException("全页下载参数不完整");
+            if (args.Length < 13 || args.Length > 15) throw new InvalidOperationException("全页下载参数不完整");
             var type = args[9];
             if (type != "track" && type != "album") throw new InvalidOperationException("全页下载支持单曲和专辑搜索结果");
             var query = ArgText(args, 10).Trim();
@@ -491,7 +570,8 @@ namespace LxMusic.Bridge.Online
             if (!repository.Sources.State.Descriptor.Supports(platform)) throw new InvalidOperationException("所选音源不支持该站点");
             if (type == "album" && !platform.SupportsCollections) throw new InvalidOperationException("该站点不支持专辑搜索");
             var session = new DownloadSession(repository, ArgText(args, 2), args[3], ArgText(args, 4),
-                DownloadFlag(args, 5, true), DownloadFlag(args, 6, false), Emit, UserMessage, DownloadWorkers(args, 13));
+                DownloadFlag(args, 5, true), DownloadFlag(args, 6, false), Emit, UserMessage, DownloadWorkers(args, 13),
+                args.Length > 14 ? ArgText(args, 14) : null, requestsPerMinute);
             var seenPages = new HashSet<string>(StringComparer.Ordinal);
             var consecutiveFailures = 0;
             const int maxPages = 10000;
@@ -601,6 +681,11 @@ namespace LxMusic.Bridge.Online
         internal long DurationMs;
         internal string ArtworkUrl, Qualities, MusicInfoJson, PreferredQuality, CollectionKind;
 
+        // The last field carries the collection kind on collection rows and the originating folder context on tracks.
+        internal string TrackContext(string prefix) =>
+            Kind == "track" && CollectionKind.StartsWith(prefix, StringComparison.Ordinal)
+                ? CollectionKind.Substring(prefix.Length) : string.Empty;
+
         internal OnlineTrack ToTrack()
         {
             var platform = OnlinePlatform.FromId(PlatformId.Length == 0 ? LxSourceId : PlatformId);
@@ -646,7 +731,10 @@ namespace LxMusic.Bridge.Online
     {
         private const int FieldCount = 15;
 
-        internal static string FromTrack(OnlineTrack track, string preferredQuality)
+        internal static string PlaylistContext(OnlineCollection collection) =>
+            collection.Platform.Id + ":" + collection.Id + "\n" + collection.Title;
+
+        internal static string FromTrack(OnlineTrack track, string preferredQuality, string context = "")
         {
             return EncodeFields(new[]
             {
@@ -654,7 +742,7 @@ namespace LxMusic.Bridge.Online
                 track.Id ?? "", track.Title ?? "", track.Artist ?? "", track.Album ?? "",
                 track.DurationMs.ToString(CultureInfo.InvariantCulture), track.ArtworkUrl ?? "",
                 string.Join(",", track.AvailableQualities.Select(q => q.Id)), track.MusicInfoJson ?? "",
-                preferredQuality ?? "320k", ""
+                preferredQuality ?? "320k", context
             });
         }
 

@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <future>
@@ -15,6 +16,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <map>
 
@@ -61,13 +63,15 @@ struct file_cached { static file::ptr g_create(file::ptr source, abort_callback&
 using t_size = size_t;
 struct file_info {
     std::map<std::string, std::string> info, meta;
+    double length = 0;
+    double get_length() const { return length; }
     void copy_info(const file_info& other) { info = other.info; }
     void info_set(const char* key, const char* value) { info[key] = value; }
     const char* info_get(const char* key) const { auto item = info.find(key); return item == info.end() ? nullptr : item->second.c_str(); }
     size_t info_get_count() const { return info.size(); }
     const char* info_enum_name(size_t index) const { auto item = info.begin(); std::advance(item, index); return item->first.c_str(); }
     const char* info_enum_value(size_t index) const { auto item = info.begin(); std::advance(item, index); return item->second.c_str(); }
-    void reset() { info.clear(); meta.clear(); }
+    void reset() { info.clear(); meta.clear(); length = 0; }
 };
 using file_info_impl = file_info;
 struct audio_chunk {
@@ -93,11 +97,14 @@ inline int resolve_calls = 0, stops = 0;
 inline std::string popup_title, popup_text;
 inline std::string stream_bytes, stream_mime, decoder_mime, decoder_prefix;
 inline bool stream_seekable = true;
+inline bool local_download = false;
 inline size_t stream_read_limit = SIZE_MAX;
 inline std::vector<std::string> quality_sequence, requested_payloads, exclusions, requested_qualities;
 inline std::vector<std::string> pinned_sources;
 inline std::string current_quality, media_error, error_stage;
 inline bool duplicate_url = false, repeat_quality = false, dynamic_bitrate = false, no_seek = false, invalid_media = false;
+inline bool reset_dynamic_info = false;
+inline std::vector<std::vector<std::string>> automatic_downloads;
 inline int source_attempts = 0, media_opens = 0, abort_on_open = 0, run_chunks = 0;
 inline int source_fail_at = 0;
 inline std::vector<std::string> failed_qualities;
@@ -113,11 +120,14 @@ inline void reset(failure mode) {
     fail = mode; collection = navigation = false; resolve_calls = stops = 0;
     popup_title.clear(); popup_text.clear(); callbacks.clear(); playback_abort = nullptr;
     stream_bytes = "fLaC_fixture_audio_payload"; stream_mime = "audio/x-ogg";
+    local_download = false;
     decoder_mime.clear(); decoder_prefix.clear(); stream_seekable = true; stream_read_limit = SIZE_MAX;
     quality_sequence.clear(); requested_payloads.clear(); exclusions.clear(); requested_qualities.clear();
     pinned_sources.clear();
     current_quality.clear(); media_error.clear(); error_stage.clear();
     duplicate_url = repeat_quality = dynamic_bitrate = no_seek = invalid_media = false;
+    reset_dynamic_info = false;
+    automatic_downloads.clear();
     source_attempts = media_opens = abort_on_open = run_chunks = source_fail_at = 0;
     failed_qualities.clear(); seek_positions.clear();
 }
@@ -162,9 +172,36 @@ struct filesystem {
     }
 };
 struct playback_control {
+    enum t_track_command { track_command_play, track_command_resume };
+    enum t_stop_reason { stop_reason_user, stop_reason_eof, stop_reason_starting_another };
     static playback_control* get() { static playback_control instance; return &instance; }
     void stop() { ++test_host::stops; test_host::playback_abort->abort(); }
 };
+using play_control = playback_control;
+struct fixture_track {
+    double catalog_length;
+    const char* get_path() const { return "fixture"; }
+    double get_length() const { return catalog_length; }
+};
+using metadb_handle_ptr = std::shared_ptr<fixture_track>;
+struct play_callback_static {
+    enum {
+        flag_on_playback_starting = 1, flag_on_playback_new_track = 2, flag_on_playback_stop = 4,
+        flag_on_playback_seek = 8, flag_on_playback_dynamic_info = 16, flag_on_playback_time = 32
+    };
+    virtual unsigned get_flags() = 0;
+    virtual void on_playback_starting(play_control::t_track_command, bool) = 0;
+    virtual void on_playback_new_track(metadb_handle_ptr) = 0;
+    virtual void on_playback_stop(play_control::t_stop_reason) = 0;
+    virtual void on_playback_seek(double) = 0;
+    virtual void on_playback_time(double) = 0;
+    virtual void on_playback_dynamic_info(const file_info&) = 0;
+    virtual void on_playback_pause(bool) = 0;
+    virtual void on_playback_edited(metadb_handle_ptr) = 0;
+    virtual void on_playback_dynamic_info_track(const file_info&) = 0;
+    virtual void on_volume_change(float) = 0;
+};
+namespace core_api { inline bool is_shutting_down() { return false; } }
 struct popup_message {
     static void g_complain(const char* title, const char* message) {
         if (!test_host::playback_abort->is_aborting()) throw std::runtime_error("popup appeared before playback stopped");
@@ -185,12 +222,14 @@ struct input_decoder {
     }
     bool can_seek() { return !test_host::no_seek; }
     void get_info(unsigned, file_info& info, abort_callback&) {
+        info.length = 4.0;
         info.info_set("codec", test_host::current_quality == "320k" ? "MP3" : "FLAC");
         info.info_set("samplerate", "44100"); info.info_set("bitrate", "320"); info.info_set("channels", "2");
         info.meta["TITLE"] = "untrusted media title";
     }
     bool get_dynamic_info(file_info& info, double& delta) {
         if (!test_host::dynamic_bitrate) return false;
+        if (test_host::reset_dynamic_info) info.reset();
         info.info_set("bitrate", "287"); delta = -0.01; return true;
     }
     bool get_dynamic_info_track(file_info&, double&) { return false; }
@@ -208,6 +247,12 @@ struct input_entry {
     }
 };
 namespace lxmusic {
+inline bool download_after_playback_enabled() { return true; }
+inline bool diagnostics_logging_enabled() noexcept { return false; }
+inline void log_diagnostics(const char*, std::string_view = {}, const char* = "", ...) noexcept {}
+inline void start_download_after_playback(std::string payload, std::string quality, std::string source) {
+    test_host::automatic_downloads.push_back({ payload, quality, source });
+}
 constexpr const char* kSchemePrefix = "lxmusic://item/";
 enum { pf_preferred_quality, pf_title, pf_artist };
 struct Payload {
@@ -230,6 +275,10 @@ inline BridgeResult run_bridge(const std::vector<std::string>& args, abort_callb
     if (test_host::fail == test_host::failure::cancelled) throw exception_aborted();
     test_host::check_failure(test_host::failure::resolve);
     if (test_host::fail == test_host::failure::empty_url) return {};
+    if (test_host::local_download && args[0] == "resolve-playback") {
+        test_host::current_quality = "local";
+        return {{{{"LOCAL"}}, {{"URL", "downloaded.wav", "flac"}}}};
+    }
     if (!test_host::quality_sequence.empty()) {
         test_host::pinned_sources.push_back(args.size() > 4 ? args[4] : "");
         if (on_line) on_line({{"SOURCEID", "1234567890abcdef1234567890abcdef"}});

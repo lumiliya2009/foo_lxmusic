@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
@@ -125,6 +126,11 @@ static class AlbumDownloadRegression
         Check(!File.Exists(Path.Combine(profile, "online-source.json")), "preview required or created a source");
         var badPreview = Bridge(profile, 1, "download-name-preview", Encode("{unknown}"), "flac");
         Check(badPreview[0][0] == "ERROR" && Decode(badPreview[0][1]).Contains("命名字段"), "invalid preview lacks useful error");
+        var previewPath = Bridge(profile, 0, "download-name-preview", Encode("{曲名}"), "flac", Encode(@"{艺术家}\{专辑名}"));
+        Check(Decode(previewPath.Single()[1]) == Path.Combine("示例专辑艺术家", "示例专辑", "示例歌曲.flac"), "subdirectory preview wrong");
+        foreach (var unsafePath in new[] { @"..\{艺术家}", @"C:\{艺术家}", @"\{艺术家}", @"{艺术家}\\{专辑名}", "{曲名}" })
+            Check(Bridge(profile, 1, "download-name-preview", Encode("{曲名}"), "flac", Encode(unsafePath))[0][0] == "ERROR",
+                "invalid subdirectory template accepted");
         var directory = Path.Combine(root, "named-transfers");
         Bridge(profile, 1, "download-batch", Encode("missing-list"), Encode(directory), "flac", Encode("{unknown}"));
         Check(!Directory.Exists(directory), "invalid template created download directory");
@@ -155,7 +161,122 @@ lx.send(lx.EVENT_NAMES.inited,{sources:{tx:{type:'music',actions:['musicUrl'],qu
             Check(done[1] == "1" && done[2] == "1", "batch deduplication or failure count wrong");
             Check(File.ReadAllText(original) == "keep", "custom naming overwrote an existing file");
             Check(File.ReadAllBytes(Path.Combine(directory, "02 - 曲名_二 - 歌手_甲 (2).flac")).SequenceEqual(bytes), "failed preceding track changed numbering or template lost in batch");
+            Check(Decode(done[3]).Contains("标签未写入"), "invalid audio did not report a tag warning");
             Check(Directory.GetFiles(directory).Length == 2, "extra or partial named download left behind");
+        }
+        TestDownloadTags(profile);
+        TestOrganizedDownloads(profile);
+    }
+
+    static void TestOrganizedDownloads(string profile)
+    {
+        var output = Path.Combine(root, "organized");
+        var list = Path.Combine(profile, "organized.txt");
+        var bytes = Encoding.ASCII.GetBytes("fLaC_folder_fixture");
+        var source = Bridge(profile, 0, "source-options").Single(line => line[0] == "SOURCE")[1];
+        string Download(string title, string artist, string album, string context, string albumArtist,
+            bool organize = true, string command = "download-batch")
+        {
+            using (var server = new Server(bytes))
+            {
+                var fields = new[] { "1", "track", "qq", "tx", "fixture", Guid.NewGuid().ToString("N"), title,
+                    artist, album, "100", "", "flac", "{\"fixtureUrl\":\"" + server.Url +
+                    "\",\"albumArtist\":\"" + albumArtist + "\"}", "flac", context };
+                var payload = Encode(string.Concat(fields.Select(value => Encoding.UTF8.GetByteCount(value) + ":" + value)));
+                File.WriteAllText(list, payload);
+                var batch = command == "download-batch";
+                var automatic = command == "download-after-playback";
+                var args = new List<string> { command, batch ? Encode(list) : payload,
+                    Encode(output), "flac", Encode("{曲名}"), "0", organize ? "1" : "0" };
+                if (automatic) args.Add(source);
+                if (organize && batch) args.Add("1");
+                if (organize && (batch || automatic)) args.Add(Encode(@"{艺术家}\{专辑名}"));
+                var done = Bridge(profile, 0, args.ToArray()).Single(line => line[0] == "DONE");
+                Check(done[1] == "1" && done[2] == "0", "organized transfer failed: " + Decode(done[3]));
+                if (automatic)
+                {
+                    Check(Bridge(profile, 0, args.ToArray()).Length == 0, "automatic download did not skip its local copy");
+                    var diagnostic = Bridge(profile, 0, args.Append("trace-auto").ToArray()).Single();
+                    Check(diagnostic.SequenceEqual(new[] { "AUTO_TRACE", "existing_local", "", "0" }),
+                        "automatic-download diagnostics did not explain the skipped local copy");
+                }
+                return Decode(done[3]);
+            }
+        }
+
+        Download("合辑歌曲", "客串歌手", "合辑专辑", "", "合辑艺术家");
+        Check(File.Exists(Path.Combine(output, "合辑艺术家", "合辑专辑", "合辑歌曲.flac")), "track artist replaced album artist");
+        Download("专辑展开曲目", "客串歌手", "歌原专辑",
+            "album:" + Encode("fixture-album") + "\n" + Encode("专辑艺术家") + "\n选中的合辑", "旧专辑艺术家");
+        Check(File.Exists(Path.Combine(output, "专辑艺术家", "选中的合辑", "专辑展开曲目.flac")), "album expansion lost its collection context");
+        Download("无专辑歌曲", "同名清单", "", "", "");
+        Check(File.Exists(Path.Combine(output, "同名清单", "无专辑歌曲.flac")), "albumless track did not use artist directory");
+        Download("歌单歌曲", "客串歌手", "合辑专辑", "playlist:qq:1\n同名清单", "合辑艺术家");
+        Download("歌单歌曲", "客串歌手", "合辑专辑", "playlist:qq:2\n同名清单", "合辑艺术家");
+        Check(File.Exists(Path.Combine(output, "同名清单 (2)", "歌单歌曲.flac")) &&
+            File.Exists(Path.Combine(output, "同名清单 (3)", "歌单歌曲.flac")), "playlist directories were merged or cross-deduplicated");
+        Check(Download("歌单重复副本", "客串歌手", "合辑专辑", "playlist:qq:1\n同名清单", "合辑艺术家").Contains("删除 1 个重复文件"),
+            "duplicates within one playlist were not cleaned");
+        Download("普通下载", "客串歌手", "合辑专辑", "playlist:qq:1\n同名清单", "合辑艺术家", organize: false);
+        Download("单曲下载", "客串歌手", "合辑专辑", "playlist:qq:1\n同名清单", "合辑艺术家", organize: false, command: "download-single");
+        Check(File.Exists(Path.Combine(output, "普通下载.flac")) && File.Exists(Path.Combine(output, "单曲下载.flac")),
+            "layout affected single download or disabled batch download");
+        Download("播后歌曲", "客串歌手", "合辑专辑", "playlist:qq:3\n播后歌单", "合辑艺术家", command: "download-after-playback");
+        Download("播后原位置", "客串歌手", "合辑专辑", "playlist:qq:3\n播后歌单", "合辑艺术家", organize: false, command: "download-after-playback");
+        Check(File.Exists(Path.Combine(output, "播后歌单", "播后歌曲.flac")) &&
+            File.Exists(Path.Combine(output, "播后原位置.flac")), "automatic download did not follow the layout setting");
+    }
+
+    static void TestDownloadTags(string profile)
+    {
+        // Short, valid silence encoded as MP3 and FLAC. The FLAC has existing album and genre tags.
+        const string mp3 = "/+MYxAAAAANIAAAAAExBTUUzLjEwMFVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV/+MYxDsAAANIAAAAAFVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV/+MYxHYAAANIAAAAAFVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV/+MYxLEAAANIAAAAAFVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVVV";
+        const string flac = "ZkxhQwAAACICQAJAAAALAAAMAfQA8AAAAyBq0A9H2K1PEgBbIrLKpI94hAAAVA0AAABMYXZmNjIuMTIuMTAyAwAAABQAAABhbGJ1bT1PcmlnaW5hbCBhbGJ1bQoAAABnZW5yZT1KYXp6FQAAAGVuY29kZXI9TGF2ZjYyLjEyLjEwMv/4JAgAygAAAM52//hkCAHf5QAAAM8K";
+        const string title = "带标签的曲目", artist = "测试艺术家", album = "测试专辑";
+        var source = Bridge(profile, 0, "source-options").Single(line => line[0] == "SOURCE")[1];
+        foreach (var sample in new[] { (Extension: "mp3", Bytes: mp3, Album: album),
+            (Extension: "flac", Bytes: flac, Album: album), (Extension: "flac", Bytes: flac, Album: "") })
+        {
+            using (var server = new Server(Convert.FromBase64String(sample.Bytes), extension: sample.Extension))
+            {
+                var output = Path.Combine(root, "tagged-" + Guid.NewGuid().ToString("N"));
+                var fields = new[] { "1", "track", "qq", "tx", "fixture", Guid.NewGuid().ToString("N"), title,
+                    artist, sample.Album, "100", "", "flac", "{\"fixtureUrl\":\"" + server.Url + "\"}", "flac", "" };
+                var payload = Encode(string.Concat(fields.Select(value => Encoding.UTF8.GetByteCount(value) + ":" + value)));
+                var download = new[] { "download-single", payload, Encode(output), "flac", Encode("{曲名}"), "0", "0" };
+                var automatic = new[] { "download-after-playback" }.Concat(download.Skip(1)).Append(source).ToArray();
+                var result = Bridge(profile, 0, sample.Extension == "mp3" ? automatic.Append("trace-auto").ToArray() : download);
+                var done = result.Single(line => line[0] == "DONE");
+                Check(done[1] == "1" && !Decode(done[3]).Contains("标签未写入"), "tagged download failed: " + Decode(done[3]));
+                if (sample.Extension == "mp3")
+                    Check(result.Where(line => line[0] == "AUTO_TRACE").Select(line => line[1]).SequenceEqual(
+                        new[] { "selecting_source", "resolve", "transfer", "file_saved" }), "automatic download stages were not reported");
+                var saved = Directory.GetFiles(output).Single();
+                using (var file = TagLib.File.Create(saved))
+                {
+                    Check(file.Tag.Title == title && file.Tag.Performers.SequenceEqual(new[] { artist }) &&
+                        file.Tag.Album == (sample.Album.Length > 0 ? album : "Original album"), "downloaded tags could not be read back");
+                    Check(file.Properties.AudioSampleRate == 8000 &&
+                        (sample.Extension == "mp3" || file.Tag.Genres.Contains("Jazz")), "tagging changed audio properties or existing genre");
+                }
+                var resolved = Bridge(profile, 0, "resolve-playback", payload, "flac");
+                Check(resolved.Any(line => line[0] == "LOCAL") &&
+                    Decode(resolved.Single(line => line[0] == "URL")[1]) == saved, "tagging invalidated the local download record");
+                Check(Bridge(profile, 0, automatic).Length == 0, "automatic download retried a track with a valid local file");
+            }
+        }
+
+        using (var server = new Server(new byte[] { 1 }, status: 503, extension: "mp3"))
+        {
+            var output = Path.Combine(root, "failed-automatic-diagnostic");
+            var fields = new[] { "1", "track", "qq", "tx", "fixture", "diagnostic-error", title, artist, album,
+                "100", "", "flac", "{\"fixtureUrl\":\"" + server.Url + "?private=fixture\"}", "flac", "" };
+            var payload = Encode(string.Concat(fields.Select(value => Encoding.UTF8.GetByteCount(value) + ":" + value)));
+            var result = Bridge(profile, 0, "download-after-playback", payload, Encode(output), "flac",
+                Encode("{曲名}"), "0", "0", source, "trace-auto");
+            var trace = result.Single(line => line[0] == "AUTO_TRACE" && line[1] == "transfer_failed");
+            Check(trace.SequenceEqual(new[] { "AUTO_TRACE", "transfer_failed", "WebException", "503" }),
+                "transfer trace did not include the safe response status");
         }
     }
 
@@ -206,11 +327,11 @@ lx.send(lx.EVENT_NAMES.inited,{sources:{tx:{type:'music',actions:['musicUrl'],qu
         readonly TcpListener listener;
         readonly Task worker;
         internal readonly string Url;
-        internal Server(byte[] body, int? declaredLength = null, int status = 200)
+        internal Server(byte[] body, int? declaredLength = null, int status = 200, string extension = "flac")
         {
             listener = new TcpListener(IPAddress.Loopback, 0);
             listener.Start();
-            Url = "http://127.0.0.1:" + ((IPEndPoint)listener.LocalEndpoint).Port + "/audio.flac";
+            Url = "http://127.0.0.1:" + ((IPEndPoint)listener.LocalEndpoint).Port + "/audio." + extension;
             worker = Task.Run(() =>
             {
                 try
@@ -226,7 +347,8 @@ lx.send(lx.EVENT_NAMES.inited,{sources:{tx:{type:'music',actions:['musicUrl'],qu
                             if (value < 0) return;
                             request.Append((char)value);
                         }
-                        var header = Encoding.ASCII.GetBytes("HTTP/1.1 " + status + " Test\r\nContent-Type: audio/flac\r\nContent-Length: " + (declaredLength ?? body.Length) + "\r\nConnection: close\r\n\r\n");
+                        var mime = extension == "mp3" ? "audio/mpeg" : "audio/flac";
+                        var header = Encoding.ASCII.GetBytes("HTTP/1.1 " + status + " Test\r\nContent-Type: " + mime + "\r\nContent-Length: " + (declaredLength ?? body.Length) + "\r\nConnection: close\r\n\r\n");
                         stream.Write(header, 0, header.Length);
                         stream.Write(body, 0, body.Length);
                     }
@@ -261,6 +383,34 @@ lx.send(lx.EVENT_NAMES.inited,{sources:{tx:{type:'music',actions:['musicUrl'],qu
         using (var cancel = new CancellationTokenSource())
             Fails(() => OnlineDownloader.Download(server.Url, directory, "cancelled.flac", (_, __) => cancel.Cancel(), cancel.Token), "cancelled download committed");
         Check(Directory.GetFiles(directory).Length == 1, "failed/cancelled downloads left partial files");
+    }
+
+    static void TestRequestPacing()
+    {
+        using (var stopped = new CancellationTokenSource())
+        {
+            try
+            {
+                OnlineHttp.SetBatchRequestLimit(120, stopped.Token);
+                OnlineHttp.BeforeBatchRequest();
+                var queued = Task.Factory.StartNew(() => OnlineHttp.BeforeBatchRequest(),
+                    CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+                Check(OnlineHttp.WaitForSourceAsync(queued, TimeSpan.FromMilliseconds(200)).GetAwaiter().GetResult(),
+                    "intentional waiting consumed the source timeout");
+                queued.GetAwaiter().GetResult();
+
+                OnlineHttp.SetBatchRequestLimit(1, stopped.Token);
+                OnlineHttp.BeforeBatchRequest();
+                stopped.CancelAfter(75);
+                try
+                {
+                    OnlineHttp.BeforeBatchRequest();
+                    throw new Exception("queued request was not cancelled");
+                }
+                catch (OperationCanceledException) { Check(stopped.IsCancellationRequested, "wrong request cancellation"); }
+            }
+            finally { OnlineHttp.SetBatchRequestLimit(0, CancellationToken.None); }
+        }
     }
 
     static void TestDuplicateCleanup()
@@ -320,6 +470,7 @@ lx.send(lx.EVENT_NAMES.inited,{sources:{tx:{type:'music',actions:['musicUrl'],qu
             TestLocalMediaDownload();
             TestNamingBridge();
             TestTransfers();
+            TestRequestPacing();
             TestDuplicateCleanup();
             if (args.Contains("--live")) TestLiveAlbum();
             Console.WriteLine(checks + " album/cover/download regression checks passed");

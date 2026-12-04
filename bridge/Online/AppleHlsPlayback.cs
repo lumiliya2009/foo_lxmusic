@@ -423,6 +423,7 @@ namespace LxMusic.Bridge.Online
                 request.Accept = "audio/mp4, application/octet-stream, */*";
                 request.AddRange(start, end);
                 request.Headers["Accept-Encoding"] = "identity";
+                OnlineHttp.BeforeBatchRequest();
                 using (var response = (HttpWebResponse)request.GetResponse())
                 {
                     var status = (int)response.StatusCode;

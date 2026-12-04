@@ -1,5 +1,6 @@
 #include "stdafx.h"
 #include <charconv>
+#include <cstdarg>
 #include <cstring>
 #include <sstream>
 
@@ -346,6 +347,36 @@ std::string data_directory() {
     return path;
 }
 
+std::string diagnostic_log_path() {
+    return data_directory() + "\\lxmusic.log";
+}
+
+void log_diagnostics(const char* event, std::string_view payload, const char* format, ...) noexcept {
+    if (!diagnostics_logging_enabled()) return;
+    try {
+        char detail[256]{};
+        va_list arguments;
+        va_start(arguments, format);
+        std::vsnprintf(detail, sizeof(detail), format, arguments);
+        va_end(arguments);
+        SYSTEMTIME time{};
+        GetSystemTime(&time);
+        char line[576]{};
+        const auto track = payload.empty() ? 0ULL : static_cast<unsigned long long>(std::hash<std::string_view>{}(payload));
+        const int count = std::snprintf(line, sizeof(line),
+            "%04d-%02d-%02dT%02d:%02d:%02d.%03dZ %s track=%016llx %s\r\n",
+            time.wYear, time.wMonth, time.wDay, time.wHour, time.wMinute, time.wSecond,
+            time.wMilliseconds, event, track, detail);
+        if (count <= 0 || count >= static_cast<int>(sizeof(line))) return;
+        CreateDirectoryW(wide(data_directory()).c_str(), nullptr);
+        const win_handle file(CreateFileW(wide(diagnostic_log_path()).c_str(), FILE_APPEND_DATA,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr));
+        if (file.get() == INVALID_HANDLE_VALUE) return;
+        DWORD written = 0;
+        WriteFile(file.get(), line, static_cast<DWORD>(count), &written, nullptr);
+    } catch (...) {}
+}
+
 void show_status(const std::string& message) {
     static service_ptr_t<ui_status_text_override> status;
     if (!status.is_valid()) ui_control::get()->override_status_text_create(status);
@@ -378,11 +409,18 @@ void copy_text_to_clipboard(const std::string& text) {
 BridgeResult run_bridge(const std::vector<std::string>& args, abort_callback& abort,
     BridgeLineCallback on_line, const std::string* standard_input) {
     if (args.empty()) throw std::runtime_error("缺少桥接命令");
+    const auto& action = args.front();
+    const auto name = !action.empty() && action.size() < 64 &&
+        action.find_first_not_of("abcdefghijklmnopqrstuvwxyz-") == std::string::npos ? action.c_str() : "unknown";
+    const auto started = GetTickCount64();
+    log_diagnostics("bridge_started", {}, "command=%s", name);
     const auto directory = component_directory();
     const auto executable = directory + "\\foo_lx_bridge.exe";
     const auto executable_w = wide(executable);
-    if (GetFileAttributesW(executable_w.c_str()) == INVALID_FILE_ATTRIBUTES)
+    if (GetFileAttributesW(executable_w.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        log_diagnostics("bridge_unavailable", {}, "command=%s error=%lu", name, GetLastError());
         throw std::runtime_error("组件包缺少 foo_lx_bridge.exe，请重新安装完整组件包");
+    }
 
     std::vector<std::string> actual;
     actual.push_back(args.front());
@@ -419,6 +457,7 @@ BridgeResult run_bridge(const std::vector<std::string>& args, abort_callback& ab
     const auto directory_w = wide(directory);
     if (!CreateProcessW(executable_w.c_str(), mutable_command.data(), nullptr, nullptr, TRUE,
         CREATE_NO_WINDOW, nullptr, directory_w.c_str(), &startup, &process)) {
+        log_diagnostics("bridge_launch_failed", {}, "command=%s error=%lu", name, GetLastError());
         throw std::runtime_error("无法启动 LX 音源桥接进程");
     }
     win_handle process_handle(process.hProcess), thread_handle(process.hThread);
@@ -466,6 +505,8 @@ BridgeResult run_bridge(const std::vector<std::string>& args, abort_callback& ab
         if (abort.is_aborting()) {
             TerminateProcess(process_handle.get(), ERROR_CANCELLED);
             WaitForSingleObject(process_handle.get(), 5000);
+            log_diagnostics("bridge_cancelled", {}, "command=%s elapsed_ms=%llu",
+                name, static_cast<unsigned long long>(GetTickCount64() - started));
             throw exception_aborted();
         }
         DWORD available = 0;
@@ -490,6 +531,9 @@ BridgeResult run_bridge(const std::vector<std::string>& args, abort_callback& ab
     }
     GetExitCodeProcess(process_handle.get(), &result.exit_code);
     consume_lines(true);
+    log_diagnostics("bridge_finished", {}, "command=%s exit_code=%lu elapsed_ms=%llu records=%llu",
+        name, result.exit_code, static_cast<unsigned long long>(GetTickCount64() - started),
+        static_cast<unsigned long long>(result.lines.size()));
     if (result.exit_code != 0) throw std::runtime_error(bridge_error(result));
     return result;
 }

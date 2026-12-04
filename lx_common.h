@@ -1,4 +1,5 @@
 #pragma once
+#include <string_view>
 
 #include "dialog_origin.h"
 
@@ -23,7 +24,7 @@ enum PayloadField : size_t {
     pf_qualities,
     pf_music_info_json,
     pf_preferred_quality,
-    pf_collection_kind,
+    pf_collection_kind, // Collection kind on collections, origin context on tracks.
     pf_count
 };
 
@@ -116,6 +117,10 @@ void install_collection_actions(t_size playlist);
 
 std::string component_directory();
 std::string data_directory();
+std::string diagnostic_log_path();
+bool diagnostics_logging_enabled() noexcept;
+void refresh_diagnostics_logging();
+void log_diagnostics(const char* event, std::string_view payload = {}, const char* format = "", ...) noexcept;
 BridgeResult run_bridge(const std::vector<std::string>& args, abort_callback& abort,
     BridgeLineCallback on_line = {}, const std::string* standard_input = nullptr);
 BridgeResult run_bridge_noabort(const std::vector<std::string>& args);
@@ -159,13 +164,17 @@ int show_kugou_playlists_dialog(std::string& input);
 bool show_update_dialog(const std::string& version, const std::string& changelog);
 void show_lyrics_dialog(const std::string& caption, const std::string& lyrics);
 void show_download_complete(const std::string& summary, const std::string& folder, HWND owner = nullptr);
-struct DownloadOptions { bool can_all_pages = false, all_pages = false, skip_failures = true, cleanup_duplicates = false; int workers = 3; };
+struct DownloadOptions {
+    bool can_all_pages = false, all_pages = false, skip_failures = true, cleanup_duplicates = false;
+    int workers = 3, requests_per_minute = 0;
+};
 struct DownloadDefaults {
-    std::string folder, quality, naming_template;
+    std::string folder, quality, naming_template, subdirectory_template;
     DownloadOptions options;
 };
 DownloadDefaults saved_download_defaults();
 bool download_overrides_enabled();
+bool download_after_playback_enabled();
 bool show_download_dialog(std::vector<std::string>& payloads, std::string& folder, std::string& quality,
     std::string& naming_template, DownloadOptions& options, HWND owner = nullptr);
 

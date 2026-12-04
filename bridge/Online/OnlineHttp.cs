@@ -1,11 +1,13 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
 using System.Net;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 
 namespace LxMusic.Bridge.Online
 {
@@ -71,6 +73,95 @@ namespace LxMusic.Bridge.Online
         private const int DefaultTimeoutMs = 20000;
         private const int DefaultMaxBytes = 2 * 1024 * 1024;
         private const int MaxRedirects = 5;
+        private static BatchRequestPacer batchRequests;
+
+        internal static void SetBatchRequestLimit(int requestsPerMinute, CancellationToken cancellation)
+        {
+            batchRequests = requestsPerMinute > 0 ? new BatchRequestPacer(requestsPerMinute, cancellation) : null;
+        }
+
+        internal static bool BatchRequestsLimited => batchRequests != null;
+
+        internal static void BeforeBatchRequest(OnlineHttpRequestHandle handle = null)
+        {
+            batchRequests?.Wait(handle);
+        }
+
+        internal static async Task<bool> WaitForSourceAsync(Task task, TimeSpan timeout)
+        {
+            var pacer = batchRequests;
+            if (pacer == null)
+                return ReferenceEquals(await Task.WhenAny(task, Task.Delay(timeout)).ConfigureAwait(false), task);
+
+            // Rate-limit queue time is intentional and must not expire a source invocation.
+            var deadline = pacer.SourceClock + (long)(timeout.TotalSeconds * Stopwatch.Frequency);
+            while (!task.IsCompleted)
+            {
+                var left = deadline - pacer.SourceClock;
+                if (left <= 0) return false;
+                var delay = (int)Math.Min(250, Math.Ceiling(left * 1000.0 / Stopwatch.Frequency));
+                await Task.WhenAny(task, Task.Delay(delay)).ConfigureAwait(false);
+            }
+            return true;
+        }
+
+        private sealed class BatchRequestPacer
+        {
+            private readonly object sync = new object();
+            private readonly long interval;
+            private readonly CancellationToken cancellation;
+            private long next, paused, waitStarted;
+            private int waiters;
+
+            internal BatchRequestPacer(int requestsPerMinute, CancellationToken cancellation)
+            {
+                interval = (60L * Stopwatch.Frequency + requestsPerMinute - 1) / requestsPerMinute;
+                this.cancellation = cancellation;
+            }
+
+            internal long SourceClock
+            {
+                get { lock (sync) return (waiters == 0 ? Stopwatch.GetTimestamp() : waitStarted) - paused; }
+            }
+
+            internal void Wait(OnlineHttpRequestHandle handle)
+            {
+                var queued = false;
+                try
+                {
+                    for (;;)
+                    {
+                        cancellation.ThrowIfCancellationRequested();
+                        if (handle != null && handle.Cancelled) throw new IOException("请求已取消");
+                        int delay;
+                        lock (sync)
+                        {
+                            var now = Stopwatch.GetTimestamp();
+                            if (now >= next)
+                            {
+                                next = now + interval;
+                                return;
+                            }
+                            if (!queued)
+                            {
+                                if (waiters++ == 0) waitStarted = now;
+                                queued = true;
+                            }
+                            delay = (int)Math.Min(100, Math.Ceiling((next - now) * 1000.0 / Stopwatch.Frequency));
+                        }
+                        Thread.Sleep(delay);
+                    }
+                }
+                finally
+                {
+                    if (queued)
+                    {
+                        lock (sync)
+                            if (--waiters == 0) paused += Stopwatch.GetTimestamp() - waitStarted;
+                    }
+                }
+            }
+        }
 
         public static OnlineHttpResponse Execute(
             string url,
@@ -133,6 +224,7 @@ namespace LxMusic.Bridge.Online
                 try
                 {
                     if (handle != null && handle.Cancelled) throw new IOException("请求已取消");
+                    BeforeBatchRequest(handle);
 
                     if (currentBody != null && currentBody.Length > 0 && currentMethod != "GET" && currentMethod != "HEAD")
                     {

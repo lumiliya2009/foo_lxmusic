@@ -61,7 +61,11 @@ namespace LxMusic.Bridge.Online
         }
 
         public static string Download(string url, string directory, string fileName,
-            Action<long, long> progress, CancellationToken cancellationToken)
+            Action<long, long> progress, CancellationToken cancellationToken) =>
+            Download(url, directory, fileName, progress, cancellationToken, null, null);
+
+        internal static string Download(string url, string directory, string fileName,
+            Action<long, long> progress, CancellationToken cancellationToken, OnlineTrack track, Action<Exception> tagWarning)
         {
             if (string.IsNullOrWhiteSpace(url)) throw new ArgumentException("下载地址为空", nameof(url));
             Directory.CreateDirectory(directory);
@@ -102,9 +106,7 @@ namespace LxMusic.Bridge.Online
                         if (received == 0) throw new IOException("播放缓存为空");
                         if (received != total) throw new IOException("播放缓存读取不完整");
                     }
-                    cancellationToken.ThrowIfCancellationRequested();
-                    File.Move(temporary, target);
-                    return target;
+                    return Publish(temporary, target, track, tagWarning, cancellationToken);
                 }
                 finally
                 {
@@ -112,46 +114,110 @@ namespace LxMusic.Bridge.Online
                 }
             }
 
-            var request = (HttpWebRequest)WebRequest.Create(url);
-            // The session limits active jobs. Do not let Framework's per-host
-            // default of two connections silently reduce the chosen count.
-            request.ServicePoint.ConnectionLimit = Math.Max(16, request.ServicePoint.ConnectionLimit);
-            request.UserAgent = OnlineHttp.BrowserUserAgent;
-            request.Timeout = 30000;
-            request.ReadWriteTimeout = 60000;
-            request.AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate;
-
             cancellationToken.ThrowIfCancellationRequested();
             try
             {
-                using (cancellationToken.Register(request.Abort))
-                using (var response = (HttpWebResponse)request.GetResponse())
-                using (var input = response.GetResponseStream())
-                using (var output = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None, 128 * 1024))
-                {
-                    var total = response.ContentLength;
-                    var buffer = new byte[128 * 1024];
-                    long received = 0;
-                    int read;
-                    while ((read = input.Read(buffer, 0, buffer.Length)) > 0)
-                    {
-                        cancellationToken.ThrowIfCancellationRequested();
-                        output.Write(buffer, 0, read);
-                        received += read;
-                        progress?.Invoke(received, total);
-                    }
-                    if (received == 0) throw new IOException("音源返回了空文件");
-                    if (total >= 0 && received != total) throw new IOException("音频文件下载不完整");
-                }
-                cancellationToken.ThrowIfCancellationRequested();
-                // Never overwrite an existing file, even if another download
-                // created it after the caller selected a unique name.
-                File.Move(temporary, target);
-                return target;
+                CopyRemoteMedia(url, temporary, progress, cancellationToken);
+                return Publish(temporary, target, track, tagWarning, cancellationToken);
             }
             finally
             {
                 try { if (File.Exists(temporary)) File.Delete(temporary); } catch { }
+            }
+        }
+
+        private static void CopyRemoteMedia(string url, string temporary, Action<long, long> progress,
+            CancellationToken cancellationToken)
+        {
+            var current = new Uri(url);
+            var limited = OnlineHttp.BatchRequestsLimited;
+            for (var redirects = 0; ; redirects++)
+            {
+                var request = (HttpWebRequest)WebRequest.Create(current);
+                // Preserve the chosen concurrency even on Framework's two-connection default.
+                request.ServicePoint.ConnectionLimit = Math.Max(16, request.ServicePoint.ConnectionLimit);
+                request.AllowAutoRedirect = !limited;
+                request.UserAgent = OnlineHttp.BrowserUserAgent;
+                request.Timeout = 30000;
+                request.ReadWriteTimeout = 60000;
+                request.AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate;
+                OnlineHttp.BeforeBatchRequest();
+                using (cancellationToken.Register(request.Abort))
+                using (var response = (HttpWebResponse)request.GetResponse())
+                {
+                    var status = (int)response.StatusCode;
+                    if (limited && status >= 300 && status < 400)
+                    {
+                        if (redirects >= request.MaximumAutomaticRedirections ||
+                            !Uri.TryCreate(current, response.Headers["Location"], out var redirected) ||
+                            (redirected.Scheme != Uri.UriSchemeHttp && redirected.Scheme != Uri.UriSchemeHttps))
+                            throw new IOException("下载地址跳转无效或跳转次数过多");
+                        current = redirected;
+                        continue;
+                    }
+                    using (var input = response.GetResponseStream())
+                    using (var output = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None, 128 * 1024))
+                    {
+                        var total = response.ContentLength;
+                        var buffer = new byte[128 * 1024];
+                        long received = 0;
+                        int read;
+                        while ((read = input.Read(buffer, 0, buffer.Length)) > 0)
+                        {
+                            cancellationToken.ThrowIfCancellationRequested();
+                            output.Write(buffer, 0, read);
+                            received += read;
+                            progress?.Invoke(received, total);
+                        }
+                        if (received == 0) throw new IOException("音源返回了空文件");
+                        if (total >= 0 && received != total) throw new IOException("音频文件下载不完整");
+                    }
+                    return;
+                }
+            }
+        }
+
+        private static string Publish(string temporary, string target, OnlineTrack track,
+            Action<Exception> tagWarning, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var extension = Path.GetExtension(target).ToLowerInvariant();
+            var tagged = Path.ChangeExtension(temporary, "tag.part");
+            try
+            {
+                var source = temporary;
+                if (track != null && (extension == ".mp3" || extension == ".flac") &&
+                    (!string.IsNullOrWhiteSpace(track.Title) || !string.IsNullOrWhiteSpace(track.Artist) ||
+                     !string.IsNullOrWhiteSpace(track.Album)))
+                {
+                    try
+                    {
+                        File.Copy(temporary, tagged);
+                        using (var audio = TagLib.File.Create(tagged, "taglib/" + extension.Substring(1), TagLib.ReadStyle.Average))
+                        {
+                            if (audio.Properties == null || audio.Properties.AudioSampleRate <= 0)
+                                throw new InvalidDataException("未识别到有效音轨");
+                            var tag = audio.GetTag(extension == ".mp3" ? TagLib.TagTypes.Id3v2 : TagLib.TagTypes.Xiph, true);
+                            if (!string.IsNullOrWhiteSpace(track.Title)) tag.Title = track.Title;
+                            if (!string.IsNullOrWhiteSpace(track.Artist)) tag.Performers = new[] { track.Artist };
+                            if (!string.IsNullOrWhiteSpace(track.Album)) tag.Album = track.Album;
+                            audio.Save();
+                        }
+                        source = tagged;
+                    }
+                    catch (Exception ex)
+                    {
+                        tagWarning?.Invoke(ex);
+                    }
+                }
+                cancellationToken.ThrowIfCancellationRequested();
+                // A concurrent download may have created the target since naming.
+                File.Move(source, target);
+                return target;
+            }
+            finally
+            {
+                try { if (File.Exists(tagged)) File.Delete(tagged); } catch { }
             }
         }
     }

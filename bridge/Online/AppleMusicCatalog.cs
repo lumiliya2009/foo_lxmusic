@@ -384,6 +384,7 @@ namespace LxMusic.Bridge.Online
                 ["artists"] = item["artists"]?.DeepClone() ?? new JArray(),
                 ["albumName"] = album,
                 ["albumId"] = item["albumId"]?.DeepClone() ?? JValue.CreateNull(),
+                ["albumArtist"] = OnlineCollectionSearch.AlbumArtistFromInfo(item),
                 ["interval"] = Math.Max(0, DurationSeconds(durationText)),
                 ["trackNumber"] = item["trackNumber"]?.DeepClone() ?? JValue.CreateNull(),
                 ["discNumber"] = item["discNumber"]?.DeepClone() ?? JValue.CreateNull(),

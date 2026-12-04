@@ -15,9 +15,8 @@ std::string decode_operation(input_lxmusic& input, abort_callback& abort, unsign
     catch (const std::exception&) { return "error"; }
 }
 
-void test_playback_failure(test_host::failure mode, bool cancel_before_dispatch = false, bool collection = false) {
+void test_playback_failure(test_host::failure mode, bool cancel_before_dispatch = false) {
     test_host::reset(mode);
-    test_host::collection = collection;
     abort_callback abort;
     test_host::playback_abort = &abort;
     input_lxmusic input;
@@ -45,11 +44,9 @@ void test_playback_failure(test_host::failure mode, bool cancel_before_dispatch 
         require(test_host::popup_title == "LX 播放失败", "missing failure dialog");
         require(test_host::popup_text.find("测试歌曲") != std::string::npos, "missing failed song title");
         require(test_host::popup_text.find("测试歌手") != std::string::npos, "missing failed artist");
-        const char* reason = collection ? "按回车打开" :
-            mode == test_host::failure::empty_url ? "没有返回可播放地址" : "fixture failure";
-        require(test_host::popup_text.find(reason) != std::string::npos, "missing failure reason");
+        require(test_host::popup_text.find("fixture failure") != std::string::npos, "missing failure reason");
     }
-    require(test_host::resolve_calls == (collection ? 0 : 1), "unexpected extra source request");
+    require(test_host::resolve_calls == 1, "unexpected extra source request");
 }
 
 void test_stream_type(const std::string& bytes, const std::string& reported, const std::string& expected,
@@ -118,13 +115,120 @@ void open_playback(input_lxmusic& input, abort_callback& abort) {
     input.decode_initialize(input_flag_playback, abort);
 }
 
+std::string expect_open_failure(const char* reason) {
+    abort_callback abort;
+    input_lxmusic input;
+    std::string message;
+    try { open_playback(input, abort); }
+    catch (const exception_io_data& error) { message = error.what(); }
+    require(message.find(reason) != std::string::npos, "host did not receive the input-open failure");
+    require(message.find("测试歌曲") != std::string::npos && message.find("测试歌手") != std::string::npos,
+        "failed track details were omitted");
+    require(test_host::callbacks.empty() && test_host::stops == 0, "input-open failure stopped the playlist");
+    return message;
+}
+
 void require_info(const file_info& info, const char* key, const char* value) {
     const auto actual = info.info_get(key);
     require(actual && std::string(actual) == value, key);
 }
 
+void test_download_completion() {
+    test_host::reset(test_host::failure::none);
+    test_host::quality_sequence = { "flac" };
+    test_host::dynamic_bitrate = test_host::reset_dynamic_info = true;
+    abort_callback abort;
+    input_lxmusic input;
+    open_playback(input, abort);
+    file_info info;
+    double delta = 0;
+    require(input.decode_get_dynamic_info(info, delta), "decoder did not provide playback info");
+    require_info(info, "lx_playback_source", "1234567890abcdef1234567890abcdef");
+    require_info(info, "lx_playback_quality", "flac");
+    require_info(info, "lx_playback_length", "4.000000");
+
+    lxmusic::playback_download_callback callback;
+    const auto track = std::make_shared<fixture_track>(fixture_track{ 8.0 });
+    const auto start = [&] {
+        callback.on_playback_starting(play_control::track_command_play, false);
+        callback.on_playback_new_track(track);
+        callback.on_playback_dynamic_info(info);
+    };
+    start();
+    callback.on_playback_time(3.0);
+    callback.on_playback_stop(play_control::stop_reason_eof);
+    require(test_host::automatic_downloads == std::vector<std::vector<std::string>>{
+        { "fixture", "flac", "1234567890abcdef1234567890abcdef" }
+    }, "full playback with an inaccurate catalog duration did not download");
+
+    start();
+    callback.on_playback_time(1.0);
+    callback.on_playback_stop(play_control::stop_reason_eof);
+    require(test_host::automatic_downloads.size() == 1, "early EOF caused a download");
+    start();
+    callback.on_playback_time(3.0);
+    callback.on_playback_stop(play_control::stop_reason_user);
+    require(test_host::automatic_downloads.size() == 1, "manual stop caused a download");
+    start();
+    callback.on_playback_seek(3.0);
+    callback.on_playback_time(3.0);
+    callback.on_playback_stop(play_control::stop_reason_eof);
+    require(test_host::automatic_downloads.size() == 1, "seeked playback caused a download");
+}
+
+void test_download_when_next_decoder_fails(bool hasFollowingTrack) {
+    test_host::reset(test_host::failure::none);
+    test_host::quality_sequence = { "flac" };
+    abort_callback abort;
+    input_lxmusic playing;
+    open_playback(playing, abort);
+    file_info info;
+    double delta = 0;
+    require(playing.decode_get_dynamic_info(info, delta), "active decoder lacked playback info");
+    lxmusic::playback_download_callback callback;
+    callback.on_playback_starting(play_control::track_command_play, false);
+    callback.on_playback_new_track(std::make_shared<fixture_track>(fixture_track{ 4.0 }));
+    callback.on_playback_dynamic_info(info);
+    callback.on_playback_time(3.0);
+    audio_chunk chunk;
+    test_host::run_chunks = 2;
+    require(playing.decode_run(chunk, abort) && playing.decode_run(chunk, abort) &&
+        !playing.decode_run(chunk, abort), "active decoder did not reach EOF");
+    test_host::source_attempts = 0;
+    test_host::fail = test_host::failure::open;
+    expect_open_failure("fixture failure");
+    if (hasFollowingTrack)
+        callback.on_playback_new_track(std::make_shared<fixture_track>(fixture_track{ 4.0 }));
+    else
+        callback.on_playback_stop(play_control::stop_reason_eof);
+    require(test_host::automatic_downloads.size() == 1,
+        "skipping the failed track lost the previous track's download");
+}
+
 int test_quality_and_info() {
     int count = 0;
+    for (const char* stage : { "", "open", "run", "seek" }) {
+        test_host::reset(test_host::failure::none);
+        test_host::local_download = true;
+        test_host::quality_sequence = { "flac" };
+        test_host::error_stage = stage;
+        test_host::failed_qualities = { "local" };
+        test_host::media_error = "downloaded file unavailable";
+        abort_callback abort;
+        input_lxmusic input;
+        open_playback(input, abort);
+        if (std::string(stage) == "seek") input.decode_seek(12.5, abort);
+        audio_chunk chunk;
+        require(!input.decode_run(chunk, abort), "downloaded playback fixture did not end");
+        require(test_host::source_attempts == (*stage ? 1 : 0), "unexpected network resolution for downloaded file");
+        if (*stage)
+            require(test_host::exclusions == std::vector<std::string>{ "" }, "local failure excluded the same online quality");
+        file_info info;
+        double delta = 0;
+        require(input.decode_get_dynamic_info(info, delta), "initial playback information was absent");
+        require_info(info, "lx_playback_source", *stage ? "1234567890abcdef1234567890abcdef" : "");
+        ++count;
+    }
     for (const char* stage : { "open", "initialize", "run", "seek" }) {
         quality_fixture(stage);
         abort_callback abort;
@@ -167,22 +271,22 @@ int test_quality_and_info() {
 
     quality_fixture();
     test_host::failed_qualities = test_host::quality_sequence;
-    expect_stopped(open_playback, "403");
+    require(expect_open_failure("403").find("已尝试音质") != std::string::npos, "attempted qualities missing");
     require(test_host::resolve_calls == 3 && test_host::media_opens == 3, "all-quality failure was not bounded");
     require(test_host::exclusions.back() == "flac,320k", "exclusions were not accumulated");
     ++count;
 
     for (const char* error : { "Unauthorized (401)", "Too Many Requests (429)", "failure 1403", "disk failure" }) {
         quality_fixture("open", error);
-        expect_stopped(open_playback, error);
+        expect_open_failure(error);
         require(test_host::resolve_calls == 1, "fatal/unrelated error retried qualities");
         ++count;
     }
     quality_fixture();
     test_host::source_fail_at = 2;
-    expect_stopped(open_playback, "鉴权失败");
+    const auto error = expect_open_failure("鉴权失败");
     require(test_host::resolve_calls == 2 && test_host::media_opens == 1, "source authentication failure was retried");
-    require(test_host::popup_text.find("403") != std::string::npos, "last media error was lost after source failure");
+    require(error.find("403") != std::string::npos, "last media error was lost after source failure");
     ++count;
 
     quality_fixture();
@@ -197,13 +301,13 @@ int test_quality_and_info() {
 
     quality_fixture();
     test_host::duplicate_url = true;
-    expect_stopped(open_playback, "重复返回");
+    expect_open_failure("重复返回");
     require(test_host::media_opens == 1 && test_host::resolve_calls == 3, "duplicate media URL was fetched repeatedly");
     ++count;
 
     quality_fixture();
     test_host::repeat_quality = true;
-    expect_stopped(open_playback, "重复返回");
+    expect_open_failure("重复返回");
     require(test_host::resolve_calls == 2, "malformed repeated quality caused a loop");
     ++count;
 
@@ -289,8 +393,14 @@ int main() {
         int count = 0;
         for (auto mode : { test_host::failure::resolve, test_host::failure::empty_url,
             test_host::failure::open, test_host::failure::initialize, test_host::failure::run, test_host::failure::seek }) {
-            test_playback_failure(mode); ++count;
-            test_playback_failure(mode, true); ++count;
+            if (mode == test_host::failure::run || mode == test_host::failure::seek) {
+                test_playback_failure(mode); ++count;
+                test_playback_failure(mode, true); ++count;
+            } else {
+                test_host::reset(mode);
+                expect_open_failure(mode == test_host::failure::empty_url ? "没有返回可播放地址" : "fixture failure");
+                ++count;
+            }
             test_host::reset(mode);
             abort_callback abort;
             input_lxmusic input;
@@ -298,7 +408,11 @@ int main() {
             require(test_host::callbacks.empty() && test_host::stops == 0, "scan/conversion affected playback");
             ++count;
         }
-        test_playback_failure(test_host::failure::none, false, true); ++count;
+        test_host::reset(test_host::failure::none);
+        test_host::collection = true;
+        expect_open_failure("按回车打开");
+        require(test_host::resolve_calls == 0, "collection failure tried to resolve audio");
+        ++count;
         for (auto mode : { test_host::failure::none, test_host::failure::cancelled }) {
             test_host::reset(mode);
             abort_callback abort;
@@ -331,6 +445,9 @@ int main() {
         require(test_host::decoder_prefix == test_host::stream_bytes.substr(0, 16), "decoder did not receive byte zero");
         ++count;
         const int quality_count = test_quality_and_info();
+        test_download_completion();
+        test_download_when_next_decoder_fails(true);
+        test_download_when_next_decoder_fails(false);
         for (const auto flags : {0u, input_flag_playback}) {
             test_host::reset(test_host::failure::resolve);
             test_host::navigation = true;

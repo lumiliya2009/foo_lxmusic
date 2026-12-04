@@ -197,10 +197,7 @@ namespace LxMusic.Bridge.Online
         private static OnlineSearchPage QqAlbumTracks(OnlineCollection collection, int page)
         {
             var safePage = Math.Max(1, page);
-            var root = GetJson(OnlineHttp.Query(QqAlbumDetail, new Dictionary<string, object>
-            {
-                ["albummid"] = collection.Id, ["format"] = "json", ["platform"] = "yqq.json"
-            }), QqHeaders(), 8 * 1024 * 1024);
+            var root = ReadQqAlbum(collection.Id);
             var list = (root["data"] as JObject)?["list"] as JArray ?? new JArray();
             var start = (safePage - 1) * PageSize;
             var end = Math.Min(list.Count, start + PageSize);
@@ -223,7 +220,7 @@ namespace LxMusic.Bridge.Online
         private static OnlineSearchPage NeteaseAlbumTracks(OnlineCollection collection, int page)
         {
             var safePage = Math.Max(1, page);
-            var root = GetJson(NeteaseAlbumDetail + "/" + collection.Id, NeteaseHeaders(), 8 * 1024 * 1024);
+            var root = ReadNeteaseAlbum(collection.Id);
             var all = root["songs"] as JArray ?? new JArray();
             var start = (safePage - 1) * PageSize;
             var end = Math.Min(all.Count, start + PageSize);
@@ -271,6 +268,60 @@ namespace LxMusic.Bridge.Online
         }
 
         // ------------------------------------------------------------- 辅助
+
+        internal static string AlbumArtistFromInfo(JObject info)
+        {
+            var album = info["album"] as JObject ?? info["al"] as JObject;
+            return ArtistCredit(info["albumArtist"] ?? info["albumArtistName"] ?? info["album_artist"] ?? info["AlbumArtist"],
+                album?["artists"] ?? album?["artist"] ?? album?["singername"]);
+        }
+
+        internal static string AlbumArtistFromRecord(JObject album) =>
+            ArtistCredit(album?["artists"] ?? album?["singers"],
+                album?["artist"] ?? album?["singer"] ?? album?["singername"] ?? album?["singerName"]);
+
+        internal static string LookupAlbumArtist(OnlinePlatform platform, string id, string title)
+        {
+            if (!platform.SupportsAlbums || string.IsNullOrWhiteSpace(id)) return string.Empty;
+            if (platform == OnlinePlatform.Qq)
+            {
+                var data = ReadQqAlbum(id)["data"] as JObject;
+                var artist = AlbumArtistFromRecord(data);
+                if (artist.Length > 0) return artist;
+            }
+            else if (platform == OnlinePlatform.Netease)
+            {
+                var album = ReadNeteaseAlbum(id)["album"] as JObject;
+                var artist = AlbumArtistFromRecord(album);
+                if (artist.Length > 0) return artist;
+            }
+
+            return Search(platform, OnlineSearchType.Albums, title, 1, 50).Collections
+                .FirstOrDefault(album => string.Equals(album.Id, id, StringComparison.Ordinal))?.Subtitle ?? string.Empty;
+        }
+
+        private static string ArtistCredit(JToken primary, JToken fallback)
+        {
+            string Read(JToken value)
+            {
+                if (value is JObject item)
+                    return TextUtil.HtmlDecode(OnlineMusicRepository.AccountText(item, "name", "singername", "artistName"));
+                if (value is JArray array)
+                    return string.Join("、", array.Select(Read).Where(name => name.Length > 0));
+                return value?.Type == JTokenType.String ? TextUtil.HtmlDecode(value.Value<string>()) : string.Empty;
+            }
+            var artist = Read(primary);
+            return artist.Length > 0 ? artist : Read(fallback);
+        }
+
+        private static JObject ReadQqAlbum(string id) =>
+            GetJson(OnlineHttp.Query(QqAlbumDetail, new Dictionary<string, object>
+            {
+                ["albummid"] = id, ["format"] = "json", ["platform"] = "yqq.json"
+            }), QqHeaders(), 8 * 1024 * 1024);
+
+        private static JObject ReadNeteaseAlbum(string id) =>
+            GetJson(NeteaseAlbumDetail + "/" + Uri.EscapeDataString(id), NeteaseHeaders(), 8 * 1024 * 1024);
 
         private static Dictionary<string, string> QqHeaders()
         {
