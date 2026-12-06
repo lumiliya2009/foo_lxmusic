@@ -35,6 +35,7 @@ These packages are restored through NuGet. Their binaries are included with comp
 | Jint | 4.16.4 | BSD-2-Clause; `licenses/Jint-BSD-2-Clause.txt` |
 | Acornima | 1.7.0 | BSD-3-Clause; `licenses/Acornima-LICENSE.txt`, `licenses/Acornima-NOTICE.txt` |
 | Newtonsoft.Json | 13.0.3 | MIT; `licenses/Newtonsoft.Json-MIT.txt` |
+| QRCoder | 1.6.0 | MIT; `licenses/QRCoder-MIT.txt` (renders the Netease Cloud Music login QR code locally) |
 | System.Buffers | 4.5.1 | MIT; `licenses/system.buffers.txt` |
 | System.Memory | 4.5.5 | MIT; `licenses/system.memory.txt` |
 | System.Numerics.Vectors | 4.5.0 | MIT; `licenses/system.numerics.vectors.txt` |

@@ -15,5 +15,6 @@
     <Compile Include="ArtistNavigationRegression.cs" />
     <Compile Include="SourceUpdateRegression.cs" />
     <Compile Include="KugouPlaylistRegression.cs" />
+    <Compile Include="NeteasePlaylistRegression.cs" />
   </ItemGroup>
 </Project>
