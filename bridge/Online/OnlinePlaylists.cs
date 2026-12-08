@@ -11,6 +11,8 @@ namespace LxMusic.Bridge.Online
     {
         public OnlinePlatform Platform { get; set; }
         public string Id { get; set; }
+        /// <summary>为 true 时 <see cref="Id"/> 是平台用户标识（目前仅网易云个人主页链接），而不是歌单标识。</summary>
+        public bool IsUser { get; set; }
     }
 
     /// <summary>从分享文本中解析平台歌单标识（不联网）。</summary>
@@ -39,6 +41,34 @@ namespace LxMusic.Bridge.Online
             var number = match.Groups[1].Value.TrimStart('0');
             return number.Length == 0 ? null : number;
         }
+
+        /// <summary>
+        /// 网易云用户 ID：纯数字，或带“网易云号 / UID / ID”前缀的数字。个人主页链接见 <see cref="NeteaseUserUrlId"/>。
+        /// </summary>
+        public static string NeteaseUserNumber(string input)
+        {
+            var match = System.Text.RegularExpressions.Regex.Match((input ?? string.Empty).Trim(),
+                @"^(?:(?:网易云音乐|网易云|网易|netease|ncm|uid|id|用户)\s*(?:号|账号|用户|id|uid)?\s*[:：]?\s*)?([0-9]{1,15})$",
+                System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+            if (!match.Success) return null;
+            var number = match.Groups[1].Value.TrimStart('0');
+            return number.Length == 0 ? null : number;
+        }
+
+        /// <summary>从网易云个人主页链接取出用户 ID，例如 #/user/home?id=…、/m/user?id=…；其他链接返回 null。</summary>
+        public static string NeteaseUserUrlId(string rawUrl)
+        {
+            var url = DecodePercentEscapes(TrimUrl(rawUrl ?? string.Empty));
+            if (string.IsNullOrWhiteSpace(url) || !IsNeteaseHost(url)) return null;
+            if (!System.Text.RegularExpressions.Regex.IsMatch(url, @"/(?:m/)?user(?:/home)?(?:[/?#]|$)",
+                System.Text.RegularExpressions.RegexOptions.IgnoreCase)) return null;
+            var id = FirstMatch(url, @"(?:^|[?&#])id=([0-9]{1,15})(?![0-9])");
+            id = id?.TrimStart('0');
+            return string.IsNullOrEmpty(id) ? null : id;
+        }
+
+        public static bool IsNeteaseHost(string url) =>
+            HostMatches(url, h => h == "163cn.tv" || h.EndsWith(".163cn.tv") || h == "163.com" || h.EndsWith(".163.com"));
 
         public static List<string> ExtractUrls(string input)
         {
@@ -641,42 +671,92 @@ namespace LxMusic.Bridge.Online
             return new OnlineSearchPage { Tracks = tracks, Page = safePage, HasNext = hasNext, Total = total };
         }
 
-        public static List<OnlineCollection> UserPlaylists(string userId, string cookie)
+        /// <summary>已授权账号的全部歌单（含私密歌单和“我喜欢的音乐”）。</summary>
+        public static List<OnlineCollection> UserPlaylists(string userId, string cookie, Func<int, JObject> fetchOffset = null)
+        {
+            return UserPlaylistCollections(userId, cookie, true, fetchOffset);
+        }
+
+        /// <summary>
+        /// 免登录读取某个网易云用户公开的歌单：自建、收藏，以及已公开的“我喜欢的音乐”。
+        /// 私密歌单不会被接口返回；用户 ID 不存在或没有公开歌单时给出可操作的提示。
+        /// </summary>
+        public static List<OnlineCollection> PublicUserPlaylists(string userId, Func<int, JObject> fetchOffset = null)
+        {
+            userId = OnlinePlaylistInputParser.NeteaseUserNumber(userId)
+                ?? throw new InvalidOperationException("请输入有效的网易云用户 ID");
+            var result = UserPlaylistCollections(userId, string.Empty, false, fetchOffset);
+            if (result.Count == 0)
+                throw new InvalidOperationException("未读取到这个网易云用户的公开歌单。请核对用户 ID，并确认歌单已设为公开" +
+                    "（“我喜欢的音乐”需在隐私设置中公开）；也可以直接粘贴歌单分享链接，或使用“扫码登录”读取自己的账号。");
+            return result;
+        }
+
+        private static List<OnlineCollection> UserPlaylistCollections(string userId, string cookie, bool accountScoped,
+            Func<int, JObject> fetchOffset)
         {
             var result = new List<OnlineCollection>();
-            var offset = 0;
-            for (var page = 0; page < 20; page++)
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            // shortcut: cap at 100 pages (10000 playlists); the endpoint's "more" flag stays true after the last page,
+            // so reading stops at the first empty page or a page with nothing new.
+            for (var page = 0; page < 100; page++)
             {
-                var url = OnlineHttp.Query("https://music.163.com/api/user/playlist",
-                    new Dictionary<string, object> { ["uid"] = userId, ["limit"] = 100, ["offset"] = offset });
-                var response = OnlineHttp.Execute(url, headers: Headers(cookie), maxBytes: 8 * 1024 * 1024);
-                if (!response.Ok) throw new InvalidOperationException("网易云音乐账号歌单读取失败");
-                var root = OnlineMusicRepository.SafeParse(response.Body);
-                if (root.Value<int?>("code") != 200) throw new InvalidOperationException("网易云音乐账号歌单读取失败，请重新授权");
-                var list = root["playlist"] as JArray ?? new JArray();
-                var before = result.Count;
+                var root = fetchOffset != null ? fetchOffset(page * PageSize) : UserPlaylistPage(userId, page * PageSize, cookie);
+                var code = root.Value<int?>("code") ?? 200;
+                if (code != 200)
+                    throw new InvalidOperationException(accountScoped
+                        ? "网易云音乐账号歌单读取失败（错误码 " + code + "），请重新扫码登录"
+                        : "网易云音乐公开歌单读取失败（错误码 " + code + "），请核对用户 ID 后重试");
+                var list = root["playlist"] as JArray
+                    ?? throw new InvalidOperationException("网易云音乐没有返回歌单列表，请稍后重试");
+                var added = 0;
                 foreach (var item in list.OfType<JObject>())
                 {
                     var id = item.Value<string>("id");
+                    if (string.IsNullOrWhiteSpace(id)) continue;
+                    // privacy 0 = public; anything else is private and only readable with the owner's login.
+                    if (!accountScoped && (item.Value<int?>("privacy") ?? 0) != 0) continue;
+                    if (!seen.Add(id)) continue;
+                    added++;
                     var title = (item.Value<string>("name") ?? string.Empty).Trim();
-                    if (string.IsNullOrWhiteSpace(id) || string.IsNullOrWhiteSpace(title)) continue;
-                    if (result.Any(c => c.Id == id)) continue;
+                    if (title.Length == 0) title = "歌单 " + id;
+                    var creator = item["creator"] as JObject;
+                    var creatorId = creator?.Value<string>("userId");
+                    var creatorName = (creator?.Value<string>("nickname") ?? string.Empty).Trim();
+                    var collected = item.Value<bool?>("subscribed") == true ||
+                        (!string.IsNullOrEmpty(creatorId) && creatorId != userId);
+                    var count = Math.Max(0, item.Value<int?>("trackCount") ?? 0);
+                    var parts = new List<string>();
+                    if (collected) parts.Add("收藏");
+                    if (creatorName.Length > 0) parts.Add(creatorName);
+                    if (!collected && (item.Value<int?>("specialType") ?? 0) == 5) parts.Add("我喜欢");
+                    if (count > 0) parts.Add(count + " 首");
                     result.Add(new OnlineCollection
                     {
                         Platform = OnlinePlatform.Netease,
-                        Id = id,
+                        // The AccountScoped flag does not survive the native payload round trip, so account lists carry it in the ID.
+                        Id = accountScoped ? "account:" + id : id,
                         Title = title,
-                        Subtitle = "授权账号歌单",
+                        Subtitle = string.Join(" · ", parts),
                         ArtworkUrl = (item.Value<string>("coverImgUrl") ?? string.Empty).Replace("http://", "https://"),
                         Kind = OnlineCollectionKind.Playlist,
-                        TrackCount = Math.Max(0, item.Value<int?>("trackCount") ?? 0),
-                        AccountScoped = true
+                        TrackCount = count,
+                        AccountScoped = accountScoped
                     });
                 }
-                if (!(root.Value<bool?>("more") ?? false) || list.Count == 0 || result.Count == before) break;
-                offset += 100;
+                if (list.Count == 0 || added == 0) break;
+                if (root["more"] is JValue more && more.Type == JTokenType.Boolean && !more.Value<bool>()) break;
             }
             return result;
+        }
+
+        private static JObject UserPlaylistPage(string userId, int offset, string cookie)
+        {
+            var url = OnlineHttp.Query("https://music.163.com/api/user/playlist",
+                new Dictionary<string, object> { ["uid"] = userId, ["limit"] = PageSize, ["offset"] = offset });
+            var response = OnlineHttp.Execute(url, headers: Headers(cookie), maxBytes: 8 * 1024 * 1024);
+            if (!response.Ok) throw new InvalidOperationException("网易云音乐返回 HTTP " + response.StatusCode + "，请稍后重试");
+            return OnlineMusicRepository.SafeParse(response.Body);
         }
 
         public static List<string> PageTrackIds(List<string> trackIds, int page)

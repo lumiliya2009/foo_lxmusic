@@ -89,6 +89,22 @@ namespace LxMusic.Bridge.Online
                             EmitPlaylists(repository.Value, new OnlinePlaylistService(repository.Value).AccountPlaylists(OnlinePlatform.Kugou));
                             break;
                         case "kugou-logout": accounts.Remove(OnlinePlatform.Kugou); Ok("已退出酷狗账号，本地登录凭据已清除"); break;
+                        case "netease-account-playlists":
+                            EmitPlaylists(repository.Value, new OnlinePlaylistService(repository.Value).AccountPlaylists(OnlinePlatform.Netease));
+                            break;
+                        case "netease-login":
+                            if (args.Length != 3 || !long.TryParse(args[2], out var neteaseOwner))
+                                throw new InvalidOperationException("网易云登录窗口参数无效");
+                            System.Windows.Forms.Application.EnableVisualStyles();
+                            System.Windows.Forms.Application.SetCompatibleTextRenderingDefault(false);
+                            using (var neteaseLogin = new NeteaseLoginDialog(accounts))
+                            {
+                                if (neteaseLogin.ShowDialog(new NeteaseLoginDialog.WindowOwner(new IntPtr(neteaseOwner))) != System.Windows.Forms.DialogResult.OK)
+                                { Ok("已取消网易云音乐登录"); break; }
+                            }
+                            EmitPlaylists(repository.Value, new OnlinePlaylistService(repository.Value).AccountPlaylists(OnlinePlatform.Netease));
+                            break;
+                        case "netease-logout": accounts.Remove(OnlinePlatform.Netease); Ok("已退出网易云音乐账号，本地登录凭据已清除"); break;
                         case "expand": Expand(repository.Value, args); break;
                         case "resolve": Resolve(repository.Value, args); break;
                         case "lyrics": Lyrics(args); break;
@@ -321,9 +337,10 @@ namespace LxMusic.Bridge.Online
         private static void PlaylistLookup(OnlineMusicRepository repository, string[] args)
         {
             if (args.Length != 3 && args.Length != 4) throw new InvalidOperationException("歌单查询参数不完整");
-            if (args.Length == 4 && args[3] != "kugou") throw new InvalidOperationException("歌单平台参数无效");
+            if (args.Length == 4 && args[3] != "kugou" && args[3] != "netease") throw new InvalidOperationException("歌单平台参数无效");
             var input = ArgText(args, 2).Trim();
-            var playlists = new OnlinePlaylistService(repository).LookupInput(input, args.Length == 4 ? OnlinePlatform.Kugou : null);
+            var platform = args.Length != 4 ? null : args[3] == "kugou" ? OnlinePlatform.Kugou : OnlinePlatform.Netease;
+            var playlists = new OnlinePlaylistService(repository).LookupInput(input, platform);
             EmitPlaylists(repository, playlists);
         }
 

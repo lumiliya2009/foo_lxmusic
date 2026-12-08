@@ -668,6 +668,38 @@ public:
     }
 };
 
+class netease_playlists_dialog : public CDialogImpl<netease_playlists_dialog> {
+public:
+    enum { IDD = IDD_LX_NETEASE_PLAYLISTS };
+    std::string value;
+
+    BEGIN_MSG_MAP(netease_playlists_dialog)
+        MSG_WM_INITDIALOG(OnInitDialog)
+        COMMAND_ID_HANDLER(IDOK, OnAction)
+        COMMAND_ID_HANDLER(IDCANCEL, OnAction)
+        COMMAND_ID_HANDLER(IDC_LX_NETEASE_ACCOUNT, OnAction)
+        COMMAND_ID_HANDLER(IDC_LX_NETEASE_LOGIN, OnAction)
+        COMMAND_ID_HANDLER(IDC_LX_NETEASE_LOGOUT, OnAction)
+    END_MSG_MAP()
+
+    BOOL OnInitDialog(CWindow, LPARAM) {
+        CenterWindow(GetParent());
+        CEdit(GetDlgItem(IDC_LX_NETEASE_INPUT)).LimitText(4096);
+        GetDlgItem(IDC_LX_NETEASE_INPUT).SetFocus();
+        return FALSE;
+    }
+    LRESULT OnAction(WORD, WORD id, HWND, BOOL&) {
+        value = dialog_text(*this, IDC_LX_NETEASE_INPUT);
+        if (id == IDOK && value.empty()) {
+            MessageBoxW(L"请输入网易云用户 ID、个人主页链接或歌单分享链接，也可使用“我的歌单”和“扫码登录”。", L"LX 在线音乐", MB_OK | MB_ICONINFORMATION);
+            GetDlgItem(IDC_LX_NETEASE_INPUT).SetFocus();
+            return 0;
+        }
+        EndDialog(id);
+        return 0;
+    }
+};
+
 class lyrics_dialog : public CDialogImpl<lyrics_dialog> {
 public:
     enum { IDD = IDD_LX_LYRICS };
@@ -1189,6 +1221,13 @@ bool show_qq_playlists_dialog(std::string& input) {
 
 int show_kugou_playlists_dialog(std::string& input) {
     kugou_playlists_dialog dialog;
+    const auto action = dialog.DoModal(core_api::get_main_window());
+    input = std::move(dialog.value);
+    return static_cast<int>(action);
+}
+
+int show_netease_playlists_dialog(std::string& input) {
+    netease_playlists_dialog dialog;
     const auto action = dialog.DoModal(core_api::get_main_window());
     input = std::move(dialog.value);
     return static_cast<int>(action);

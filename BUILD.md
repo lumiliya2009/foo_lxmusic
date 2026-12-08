@@ -41,6 +41,8 @@ dotnet run --project ./tests/DownloadPagesRegression.csproj -c Release
 dotnet run --project ./tests/QualityRegression.csproj -c Release
 dotnet run --project ./tests/QualityRegression.csproj -c Release -- --kugou
 dotnet run --project ./tests/QualityRegression.csproj -c Release -- --kugou-live
+dotnet run --project ./tests/QualityRegression.csproj -c Release -- --netease
+dotnet run --project ./tests/QualityRegression.csproj -c Release -- --netease-live
 dotnet run --project ./tests/UpdateRegression.csproj -c Release
 ./tests/run-input-regression.ps1 -Platform Win32
 ./tests/run-input-regression.ps1 -Platform x64

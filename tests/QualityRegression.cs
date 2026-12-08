@@ -865,6 +865,12 @@ lx.send(lx.EVENT_NAMES.inited,{sources:{wy:{type:'music',actions:['musicUrl'],qu
                 Console.WriteLine(checks + " Kugou playlist/account checks passed");
                 return 0;
             }
+            if (args.Contains("--netease") || args.Contains("--netease-live"))
+            {
+                checks += NeteasePlaylistRegression.Run(profile, args.Contains("--netease-live"));
+                Console.WriteLine(checks + " Netease playlist/account checks passed");
+                return 0;
+            }
             if (args.Contains("--artist-apple"))
             {
                 checks += AppleQualityRegression.Run();
@@ -887,6 +893,7 @@ lx.send(lx.EVENT_NAMES.inited,{sources:{wy:{type:'music',actions:['musicUrl'],qu
             checks += AppleQualityRegression.Run();
             checks += ArtistNavigationRegression.Run();
             checks += KugouPlaylistRegression.Run(profile);
+            checks += NeteasePlaylistRegression.Run(profile);
             LxMusic.Bridge.AppPaths.Initialize(profile);
             TestBridge();
             TestLibrary();

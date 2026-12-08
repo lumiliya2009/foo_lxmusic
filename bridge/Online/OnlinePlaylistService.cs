@@ -7,7 +7,7 @@ using Newtonsoft.Json.Linq;
 
 namespace LxMusic.Bridge.Online
 {
-    /// <summary>歌单导入：公开分享链接、QQ 号、酷狗号、授权账号歌单。</summary>
+    /// <summary>歌单导入：公开分享链接、QQ 号、酷狗号、网易云用户 ID、授权账号歌单。</summary>
     public sealed class OnlinePlaylistService
     {
         private readonly OnlineMusicRepository _repository;
@@ -21,6 +21,7 @@ namespace LxMusic.Bridge.Online
         public List<OnlineCollection> LookupInput(string input, OnlinePlatform platform = null)
         {
             var clean = (input ?? string.Empty).Trim();
+            if (ReferenceEquals(platform, OnlinePlatform.Netease)) return LookupNetease(clean);
             if (platform == OnlinePlatform.Kugou)
             {
                 var kugouNumber = OnlinePlaylistInputParser.KugouNumber(clean);
@@ -62,6 +63,80 @@ namespace LxMusic.Bridge.Online
             return result;
         }
 
+        /// <summary>
+        /// 网易云：数字用户 ID、个人主页链接 → 该用户的公开歌单；歌单分享链接 → 该歌单。
+        /// 同一段分享文字里有多个链接时一并读取。
+        /// </summary>
+        private List<OnlineCollection> LookupNetease(string input)
+        {
+            var userNumber = OnlinePlaylistInputParser.NeteaseUserNumber(input);
+            if (userNumber != null) return NeteasePlaylistLoader.PublicUserPlaylists(userNumber);
+
+            var urls = OnlinePlaylistInputParser.ExtractUrls(input);
+            if (urls.Count == 0)
+                throw new InvalidOperationException("请输入网易云用户 ID，或粘贴网易云个人主页、公开歌单的分享链接");
+
+            var targets = new List<OnlinePlaylistTarget>();
+            var problems = new List<string>();
+            foreach (var url in urls)
+            {
+                if (!OnlinePlaylistInputParser.IsNeteaseHost(url)) continue;
+                OnlinePlaylistTarget target = null;
+                try
+                {
+                    var userId = OnlinePlaylistInputParser.NeteaseUserUrlId(url);
+                    if (userId != null) target = new OnlinePlaylistTarget { Platform = OnlinePlatform.Netease, Id = userId, IsUser = true };
+                    else
+                    {
+                        target = OnlinePlaylistInputParser.ParseUrl(url) ?? ResolveNeteaseLink(url);
+                        if (target != null && !ReferenceEquals(target.Platform, OnlinePlatform.Netease)) target = null;
+                    }
+                }
+                catch (Exception ex) { problems.Add(ex.Message); }
+                if (target == null || targets.Any(t => t.IsUser == target.IsUser && t.Id == target.Id)) continue;
+                targets.Add(target);
+            }
+            if (targets.Count == 0)
+                throw new InvalidOperationException(problems.Count > 0
+                    ? string.Join("；", problems.Distinct())
+                    : "没有识别到网易云用户或公开歌单，请复制完整的分享链接后重试");
+
+            var result = new List<OnlineCollection>();
+            foreach (var target in targets)
+            {
+                try
+                {
+                    if (target.IsUser) result.AddRange(NeteasePlaylistLoader.PublicUserPlaylists(target.Id));
+                    else result.Add(NeteasePlaylistLoader.Metadata(target.Id));
+                }
+                catch (Exception ex) { problems.Add(ex.Message); }
+            }
+            if (result.Count == 0)
+                throw new InvalidOperationException(problems.Count > 0 ? string.Join("；", problems.Distinct()) : "没有识别到可导入的网易云歌单");
+            return result;
+        }
+
+        /// <summary>网易云短链（163cn.tv 等）：跟随跳转后再识别是用户主页还是歌单。</summary>
+        private static OnlinePlaylistTarget ResolveNeteaseLink(string url)
+        {
+            var response = OnlineHttp.Execute(url, headers: new Dictionary<string, string>
+            {
+                ["Referer"] = "https://music.163.com/",
+                ["User-Agent"] = OnlineHttp.BrowserUserAgent
+            }, maxBytes: 512 * 1024);
+            if (!response.Ok) throw new InvalidOperationException("在线服务返回 HTTP " + response.StatusCode);
+            var candidates = new List<string> { response.FinalUrl };
+            candidates.AddRange(OnlinePlaylistInputParser.ExtractUrls(response.Body));
+            foreach (var candidate in candidates)
+            {
+                var userId = OnlinePlaylistInputParser.NeteaseUserUrlId(candidate);
+                if (userId != null) return new OnlinePlaylistTarget { Platform = OnlinePlatform.Netease, Id = userId, IsUser = true };
+                var target = OnlinePlaylistInputParser.ParseUrl(candidate);
+                if (target != null && ReferenceEquals(target.Platform, OnlinePlatform.Netease)) return target;
+            }
+            throw new InvalidOperationException("无法从链接中识别网易云歌单或用户，请确认链接完整");
+        }
+
         public OnlineCollection Metadata(OnlinePlaylistTarget target)
         {
             if (ReferenceEquals(target.Platform, OnlinePlatform.Kugou)) return KugouPlaylistApi.Metadata(target.Id);
@@ -82,15 +157,28 @@ namespace LxMusic.Bridge.Online
                 return (collection.Id ?? string.Empty).StartsWith("account:", StringComparison.Ordinal)
                     ? KugouAccountApi.Tracks(collection, _repository.Accounts.Account(OnlinePlatform.Kugou), page)
                     : KugouPlaylistApi.Tracks(collection, page);
+            if (ReferenceEquals(collection.Platform, OnlinePlatform.Netease)) return NeteaseTracks(collection, page);
             var cookie = _repository.Accounts.Account(collection.Platform)?.Cookie ?? string.Empty;
             OnlineSearchPage result;
-            if (ReferenceEquals(collection.Platform, OnlinePlatform.Netease))
-                result = NeteasePlaylistLoader.Tracks(collection.Id, page, cookie);
-            else if (ReferenceEquals(collection.Platform, OnlinePlatform.Kuwo))
+            if (ReferenceEquals(collection.Platform, OnlinePlatform.Kuwo))
                 result = OnlineCatalogBrowser.KuwoPlaylistTracks(collection, page);
             else
                 result = QqPlaylistTracks(collection, cookie, page);
             return result;
+        }
+
+        /// <summary>
+        /// 只有“我的歌单”里带 account: 前缀的歌单才携带登录 Cookie；公开歌单一律匿名读取，
+        /// 这样过期的旧登录或损坏的账号文件都不会影响公开歌单。
+        /// </summary>
+        private OnlineSearchPage NeteaseTracks(OnlineCollection collection, int page)
+        {
+            const string prefix = "account:";
+            var id = collection.Id ?? string.Empty;
+            if (!id.StartsWith(prefix, StringComparison.Ordinal)) return NeteasePlaylistLoader.Tracks(id, page, string.Empty);
+            var account = _repository.Accounts.Account(OnlinePlatform.Netease)
+                ?? throw new InvalidOperationException("请先点击“扫码登录”授权网易云音乐账号");
+            return NeteasePlaylistLoader.Tracks(id.Substring(prefix.Length), page, account.Cookie);
         }
 
         internal OnlineSearchPage AllTracks(OnlineCollection collection, Func<int, OnlineSearchPage> readPage = null)
@@ -119,9 +207,8 @@ namespace LxMusic.Bridge.Online
         {
             var account = _repository.Accounts.Account(platform);
             if (ReferenceEquals(platform, OnlinePlatform.Kugou)) return KugouAccountApi.Playlists(account);
+            if (ReferenceEquals(platform, OnlinePlatform.Netease)) return NeteaseAccountApi.Playlists(account);
             if (account == null) throw new InvalidOperationException("请先在“账号授权”中授权" + platform.Label + "账号");
-            if (ReferenceEquals(platform, OnlinePlatform.Netease))
-                return NeteasePlaylistLoader.UserPlaylists(account.Summary.UserId, account.Cookie);
             if (ReferenceEquals(platform, OnlinePlatform.Qq))
             {
                 var cookies = OnlineAccountCookies.Parse(account.Cookie);
