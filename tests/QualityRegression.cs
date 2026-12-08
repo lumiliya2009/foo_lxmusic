@@ -890,6 +890,7 @@ lx.send(lx.EVENT_NAMES.inited,{sources:{wy:{type:'music',actions:['musicUrl'],qu
             TestConsole();
             TestOrdering();
             TestKunyinRateLimit();
+            checks += QishuiPlaybackRegression.Run();
             checks += AppleQualityRegression.Run();
             checks += ArtistNavigationRegression.Run();
             checks += KugouPlaylistRegression.Run(profile);

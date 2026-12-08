@@ -430,10 +430,12 @@ namespace LxMusic.Bridge.Online
             var tokens = RemainingQualityTokens(track, requested, excluded);
             if (tokens.Count == 0) throw new InvalidOperationException("当前歌曲的可用音质均已尝试");
             var sourceId = Sources.State.Descriptor.MatchSourceId(track.Platform);
-            var runtime = EnsureRuntime();
-            var kunyin = KunyinMediaBackend.CanResolve(state, Sources.Current) &&
-                KunyinMediaBackend.Handles(track)
-                ? KunyinMediaBackend.EndpointsFor(Sources.Current) : null;
+            var selected = Sources.Current;
+            var useNative = ReferenceEquals(track.Platform, OnlinePlatform.Qishui)
+                ? KunyinMediaBackend.SupportsQishui(state, selected)
+                : KunyinMediaBackend.Handles(track) && KunyinMediaBackend.CanResolve(state, selected);
+            var kunyin = useNative ? KunyinMediaBackend.EndpointsFor(selected) : null;
+            var runtime = kunyin == null ? EnsureRuntime() : null;
             Exception lastError = null;
             foreach (var token in tokens)
             {

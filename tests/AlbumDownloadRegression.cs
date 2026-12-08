@@ -78,6 +78,11 @@ static class AlbumDownloadRegression
         var cache = Path.Combine(profile, "apple-audio");
         var output = Path.Combine(root, "local-media-output");
         Directory.CreateDirectory(cache);
+        var qishui = Directory.CreateDirectory(Path.Combine(profile, "qishui-audio"));
+        var qishuiFile = Path.Combine(qishui.FullName, "local.flac");
+        File.WriteAllText(qishuiFile, "fixture-qishui");
+        var qishuiSaved = OnlineDownloader.Download(qishuiFile, output, "qishui.flac", null, CancellationToken.None);
+        Check(File.ReadAllText(qishuiSaved) == "fixture-qishui", "Qishui cache was not copied");
         var bytes = Encoding.ASCII.GetBytes("fixture-decrypted-apple-audio");
         var source = Path.Combine(cache, "fixture.m4a");
         File.WriteAllBytes(source, bytes);

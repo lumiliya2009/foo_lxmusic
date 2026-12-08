@@ -6,6 +6,8 @@
 
 单首在线歌曲的右键菜单提供“查看歌手名的所有歌曲”和“查看歌手名的所有专辑”，支持 QQ 音乐、酷狗音乐、网易云音乐和 Apple Music，可翻页浏览。合唱曲目默认查看首位歌手。
 
+使用 ikun 音源时，在搜索窗口选择“汽水音乐”即可搜索和播放。支持 128k、320k 和无损 FLAC，具体音质取决于曲目和音源授权。
+
 ## 下载
 
 - [foobar2000 v1.x · 32 位](https://github.com/lumiliya2009/foo_lxmusic/releases/download/v0.1.21/foo_lxmusic-0.1.21-fb1-x86.fb2k-component)

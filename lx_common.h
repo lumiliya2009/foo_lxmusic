@@ -6,7 +6,7 @@ namespace lxmusic {
 
 constexpr const char* kSchemePrefix = "lxmusic://item/";
 constexpr const char* kSchemeSuffix = ".lxmusic";
-constexpr const char* kVersion = "0.1.26";
+constexpr const char* kVersion = "0.1.27";
 
 enum PayloadField : size_t {
     pf_version = 0,

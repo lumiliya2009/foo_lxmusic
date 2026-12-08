@@ -15,7 +15,7 @@ $bridgePackageFiles = @(
     'foo_lx_bridge.exe',
     'foo_lx_bridge.exe.config'
 )
-$version = '0.1.26'
+$version = '0.1.27'
 
 $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
 if (-not (Test-Path -LiteralPath $vswhere)) { throw '找不到 Visual Studio Installer (vswhere.exe)' }

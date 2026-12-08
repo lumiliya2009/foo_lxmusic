@@ -51,6 +51,22 @@ namespace LxMusic.Bridge.Online
         internal static bool CanResolve(OnlineSourceState source, StoredOnlineSource stored) =>
             EndpointsFor(stored) != null && IsKunyinSource(source, stored);
 
+        internal static bool SupportsQishui(OnlineSourceState state, StoredOnlineSource stored)
+        {
+            var endpoints = EndpointsFor(stored);
+            return endpoints != null && new Uri(endpoints.Origin).Host.Equals("c.wwwweb.top", StringComparison.OrdinalIgnoreCase)
+                && IsKunyinSource(state, stored);
+        }
+
+        internal static void IncludeQishui(OnlineSourceState state, StoredOnlineSource stored)
+        {
+            var descriptor = state.Descriptor;
+            if (descriptor.Supports(OnlinePlatform.Qishui) || !SupportsQishui(state, stored)) return;
+            descriptor.Sources["qs"] = new List<string> { "128k", "320k", "flac" };
+            descriptor.Actions["qs"] = new List<string> { "musicUrl" };
+            descriptor.Names["qs"] = OnlinePlatform.Qishui.Label;
+        }
+
         internal static bool Handles(OnlineTrack track) =>
             ReferenceEquals(track?.Platform, OnlinePlatform.Qq) ||
             ReferenceEquals(track?.Platform, OnlinePlatform.Kugou) ||
@@ -67,6 +83,13 @@ namespace LxMusic.Bridge.Online
                 QualityId(quality), endpoints);
             var url = response.Value<string>("url") ?? string.Empty;
             if (url.Length == 0) throw new InvalidOperationException("ikun 播放接口没有返回地址");
+            if (ReferenceEquals(track.Platform, OnlinePlatform.Qishui))
+            {
+                var actual = OnlineQuality.FromId(response.Value<string>("quality")) ?? quality ?? OnlineQuality.High;
+                var local = QishuiPlayback.Prepare(track.Id, actual, url, response.Value<string>("ekey"));
+                return new ResolvedOnlineMedia { Url = local, Quality = actual, SourceQuality = actual.Id,
+                    MimeType = OnlineMusicRepository.MimeTypeFromUrl(local) };
+            }
             if (IsEncryptedContainer(url))
             {
                 var ekey = response.Value<string>("ekey");
@@ -118,6 +141,7 @@ namespace LxMusic.Bridge.Online
                 body: bytes,
                 timeoutMs: 45000,
                 maxBytes: 1024 * 1024,
+                followMax: ReferenceEquals(platform, OnlinePlatform.Qishui) ? 0 : 5,
                 useSystemProxy: true));
         }
 
@@ -204,6 +228,7 @@ namespace LxMusic.Bridge.Online
             ReferenceEquals(platform, OnlinePlatform.Kugou) ? "kugou" :
             ReferenceEquals(platform, OnlinePlatform.Netease) ? "wyy" :
             ReferenceEquals(platform, OnlinePlatform.Kuwo) ? "kuwo" :
+            ReferenceEquals(platform, OnlinePlatform.Qishui) ? "qs" :
             ReferenceEquals(platform, OnlinePlatform.Apple) ? "apple" : string.Empty;
 
         private static string QualityId(string quality) => OnlineQuality.FromId(quality)?.Id ?? "320k";

@@ -139,7 +139,7 @@ namespace LxMusic.Bridge.Online
             var descriptor = JsonConvert.DeserializeObject<LxSourceDescriptor>(
                 JsonConvert.SerializeObject(stored.Descriptor ?? new LxSourceDescriptor()));
             SourceMetadata.Complete(descriptor, stored.Script);
-            return new OnlineSourceState
+            var state = new OnlineSourceState
             {
                 Id = stored.Id,
                 Name = !string.IsNullOrWhiteSpace(descriptor.Name) && descriptor.Name != "LX 在线音源"
@@ -151,6 +151,8 @@ namespace LxMusic.Bridge.Online
                 Imported = true,
                 Descriptor = descriptor
             };
+            KunyinMediaBackend.IncludeQishui(state, stored);
+            return state;
         }
 
         public void Save(string url, string script, LxSourceDescriptor descriptor, string displayName, string origin = null)

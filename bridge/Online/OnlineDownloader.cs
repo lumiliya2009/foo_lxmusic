@@ -75,10 +75,10 @@ namespace LxMusic.Bridge.Online
             if (localMedia)
             {
                 var sourcePath = Path.GetFullPath(fileUri?.LocalPath ?? url);
-                var cacheRoot = Path.GetFullPath(AppPaths.File("apple-audio"))
-                    .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) +
-                    Path.DirectorySeparatorChar;
-                if (!sourcePath.StartsWith(cacheRoot, StringComparison.OrdinalIgnoreCase))
+                var sourceDirectory = Path.GetDirectoryName(sourcePath);
+                var appleRoot = Path.GetFullPath(AppPaths.File("apple-audio")).TrimEnd(Path.DirectorySeparatorChar);
+                var inAppleCache = sourcePath.StartsWith(appleRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+                if (!inAppleCache && !string.Equals(sourceDirectory, Path.GetFullPath(AppPaths.File("qishui-audio")), StringComparison.OrdinalIgnoreCase))
                     throw new InvalidOperationException("本地播放缓存路径无效");
                 cancellationToken.ThrowIfCancellationRequested();
                 try

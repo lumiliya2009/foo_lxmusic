@@ -11,6 +11,7 @@
     <Reference Include="System.Drawing" />
     <ProjectReference Include="../bridge/foo_lx_bridge.csproj" />
     <Compile Include="QualityRegression.cs" />
+    <Compile Include="QishuiPlaybackRegression.cs" />
     <Compile Include="AppleQualityRegression.cs" />
     <Compile Include="ArtistNavigationRegression.cs" />
     <Compile Include="SourceUpdateRegression.cs" />

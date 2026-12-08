@@ -83,7 +83,8 @@ namespace LxMusic.Bridge.Online
             OnlineHttpRequestHandle handle = null,
             bool useSystemProxy = false,
             bool forceDirect = false,
-            Action<long, long> progress = null)
+            Action<long, long> progress = null,
+            bool binaryOnly = false)
         {
             var currentUrl = ValidatePublicHttpUrl(url);
             var currentMethod = string.IsNullOrWhiteSpace(method) ? "GET" : method.ToUpperInvariant();
@@ -160,7 +161,7 @@ namespace LxMusic.Bridge.Online
                         }
 
                         var bytes = ReadLimited(response.GetResponseStream(), maxBytes, progress, response.ContentLength);
-                        return Build(response, status, bytes, currentUrl);
+                        return Build(response, status, bytes, currentUrl, binaryOnly);
                     }
                 }
                 catch (WebException ex) when (ex.Response is HttpWebResponse errorResponse)
@@ -185,7 +186,7 @@ namespace LxMusic.Bridge.Online
                         byte[] errorBytes;
                         try { errorBytes = ReadLimited(errorResponse.GetResponseStream(), maxBytes); }
                         catch { errorBytes = Array.Empty<byte>(); }
-                        return Build(errorResponse, status, errorBytes, currentUrl);
+                        return Build(errorResponse, status, errorBytes, currentUrl, binaryOnly);
                     }
                 }
                 finally
@@ -197,7 +198,7 @@ namespace LxMusic.Bridge.Online
             throw new InvalidOperationException("在线服务跳转次数过多");
         }
 
-        private static OnlineHttpResponse Build(HttpWebResponse response, int status, byte[] bytes, string currentUrl)
+        private static OnlineHttpResponse Build(HttpWebResponse response, int status, byte[] bytes, string currentUrl, bool binaryOnly)
         {
             var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             foreach (var key in response.Headers.AllKeys)
@@ -223,7 +224,7 @@ namespace LxMusic.Bridge.Online
                 StatusCode = status,
                 StatusMessage = response.StatusDescription ?? string.Empty,
                 Headers = headers,
-                Body = charset.GetString(bytes),
+                Body = binaryOnly ? string.Empty : charset.GetString(bytes),
                 BodyBytes = bytes,
                 FinalUrl = string.IsNullOrWhiteSpace(response.ResponseUri?.ToString()) ? currentUrl : response.ResponseUri.ToString()
             };
